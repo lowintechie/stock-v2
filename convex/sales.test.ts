@@ -353,6 +353,43 @@ describe("sales.checkout", () => {
     }
   });
 
+  test("the customer filter finds invoices linked to archived phone variants", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const [legacyId, internationalId, unrelatedId] = await t.run((ctx) =>
+      Promise.all(["10000001", "85510000001", "100000019"].map((phone) =>
+        ctx.db.insert("customers", {
+          name: "Past customer",
+          nameLower: "past customer",
+          phone,
+          active: false,
+        }),
+      )),
+    );
+    const first = await createSale(t, ids, [{ variantId: ids.variantM, qty: 1 }]);
+    const second = await createSale(t, ids, [{ variantId: ids.variantL, qty: 1 }]);
+    const unrelated = await createSale(t, ids, [{ variantId: ids.variantM, qty: 1 }]);
+    await t.run(async (ctx) => {
+      await ctx.db.patch(first.sale._id, { customerId: legacyId });
+      await ctx.db.patch(second.sale._id, { customerId: internationalId });
+      await ctx.db.patch(unrelated.sale._id, { customerId: unrelatedId });
+    });
+
+    const customers = await t.query(api.sales.searchFilterCustomers, { search: "010 000 001" });
+    expect(customers.map((c) => c._id).sort()).toEqual(
+      [ids.customerId, legacyId, internationalId].sort(),
+    );
+    for (const customerId of [ids.customerId, legacyId]) {
+      const { page } = await t.query(api.sales.list, {
+        customerId, paginationOpts: { numItems: 20, cursor: null },
+      });
+      expect(page.map((row) => row.sale._id).sort()).toEqual(
+        [first.sale._id, second.sale._id].sort(),
+      );
+      expect((await t.query(api.sales.summary, { customerId })).count).toBe(2);
+    }
+  });
+
   test("finds older orders by phone, name, and selected customer past the recent window", async () => {
     const t = convexTest(schema, modules);
     const ids = await seed(t);
@@ -398,6 +435,33 @@ describe("sales.checkout", () => {
       });
       expect(earlier.page.map((row) => row.sale._id)).toEqual([olderSaleId]);
       expect((await t.query(api.sales.summary, dateFilters)).count).toBe(1);
+    }
+  });
+
+  test("matches a full invoice and phone against the same sale", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const first = await createSale(t, ids, [{ variantId: ids.variantM, qty: 1 }]);
+    const otherCustomerId = await t.run((ctx) => ctx.db.insert("customers", {
+      name: "Other customer",
+      nameLower: "other customer",
+      phone: "099000001",
+      active: true,
+    }));
+    const second = await createSale(t, ids, [{ variantId: ids.variantL, qty: 1 }], {
+      customerId: otherCustomerId,
+    });
+
+    for (const [search, expected] of [
+      [`${first.sale.code} + 010 000 001`, [first.sale._id]],
+      [`${second.sale.code} + 010 000 001`, []],
+      [`${second.sale.code} +855 99 000 001`, [second.sale._id]],
+    ] as const) {
+      const { page } = await t.query(api.sales.list, {
+        search, paginationOpts: { numItems: 20, cursor: null },
+      });
+      expect(page.map((row) => row.sale._id)).toEqual(expected);
+      expect((await t.query(api.sales.summary, { search })).count).toBe(expected.length);
     }
   });
 

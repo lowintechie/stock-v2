@@ -26,6 +26,7 @@ import {
 import {
   checkoutLine,
   checkoutPayment,
+  customerDoc,
   refundInput,
   resolutionInput,
   saleDetail,
@@ -1053,27 +1054,31 @@ function equivalentPhoneNumbers(phone: string, hasPlus: boolean): string[] {
   return [phone, ...formats.filter((candidate) => candidate !== phone)];
 }
 
+async function exactPhoneCustomers(ctx: { db: QueryCtx["db"] }, phones: string[]) {
+  const matches = await Promise.all(phones.map((phone) =>
+    ctx.db.query("customers")
+      .withIndex("by_phone", (q) => q.eq("phone", phone))
+      .take(CUSTOMER_MATCH_LIMIT),
+  ));
+  return matches.flat();
+}
+
 /** Resolve phone/name prefixes, also matching exact alternate phone formats. */
-async function customersMatchingTerm(
+async function searchCustomers(
   ctx: { db: QueryCtx["db"] },
   term: string,
-): Promise<Id<"customers">[]> {
-  // A 1-3 digit term is the invoice-sequence shortcut ("002" finds the day's
-  // 002nd invoice) — keep it code-only, otherwise "012" would also pull in
-  // every customer whose phone starts with 012.
-  if (!term || isInvoiceSequenceSearch(term)) return [];
+): Promise<Doc<"customers">[]> {
   const rawTerm = term.toLowerCase();
   const phoneTerm = /^[+()0-9.\s-]+$/.test(rawTerm)
     ? normalizePhone(rawTerm)
     : "";
   if (!phoneTerm) {
-    const rows = await ctx.db
+    return await ctx.db
       .query("customers")
       .withIndex("by_nameLower", (q) =>
         q.gte("nameLower", rawTerm).lt("nameLower", `${rawTerm}￿`),
       )
       .take(CUSTOMER_MATCH_LIMIT);
-    return rows.map((c) => c._id);
   }
 
   // Try equivalent complete numbers exactly, keeping the existing prefix
@@ -1085,22 +1090,40 @@ async function customersMatchingTerm(
         q.gte("phone", phoneTerm).lt("phone", `${phoneTerm}￿`),
       )
       .take(CUSTOMER_MATCH_LIMIT),
-    Promise.all(
-      equivalentPhoneNumbers(phoneTerm, rawTerm.startsWith("+")).map((phone) =>
-        ctx.db
-          .query("customers")
-          .withIndex("by_phone", (q) => q.eq("phone", phone))
-          .take(CUSTOMER_MATCH_LIMIT),
-      ),
-    ),
+    exactPhoneCustomers(ctx, equivalentPhoneNumbers(phoneTerm, rawTerm.startsWith("+"))),
   ]);
-  const ids = [...exactMatches.flat(), ...prefixMatches].map((c) => c._id);
-  return [...new Set(ids)].slice(0, CUSTOMER_MATCH_LIMIT);
+  const byId = new Map([...exactMatches, ...prefixMatches].map((c) => [c._id, c]));
+  return [...byId.values()].slice(0, CUSTOMER_MATCH_LIMIT);
+}
+
+// Sales history can be searched by archived customers as well as active ones.
+export const searchFilterCustomers = query({
+  args: { search: v.string() },
+  returns: v.array(customerDoc),
+  handler: async (ctx, args) => {
+    await requireUser(ctx);
+    const term = args.search.trim();
+    return term ? await searchCustomers(ctx, term) : [];
+  },
+});
+
+async function selectedCustomerIds(ctx: { db: QueryCtx["db"] }, customerId: Id<"customers">) {
+  const customer = await ctx.db.get(customerId);
+  const phone = customer?.phone;
+  const ids = new Set([customerId]);
+  if (phone && !customer?.isWalkIn) {
+    const equivalents = equivalentPhoneNumbers(phone, false);
+    for (const match of await exactPhoneCustomers(ctx, equivalents.length ? equivalents : [phone])) {
+      if (!match.isWalkIn) ids.add(match._id);
+      if (ids.size >= CUSTOMER_MATCH_LIMIT) break;
+    }
+  }
+  return ids;
 }
 
 /** Derived payment state of a row: paid when nothing is left, unpaid when
  * nothing was paid, partly_paid in between. Cancelled and draft rows are
- * excluded before this runs (see filteredRows) — cancelled would otherwise
+ * excluded before this runs (see filteredSales) — cancelled would otherwise
  * compute to "paid" via the forced-0 remaining. */
 function paymentStateOf(row: {
   paid: number;
@@ -1113,25 +1136,36 @@ function paymentStateOf(row: {
 
 /** Routing shared by list and summary so both always agree: the filtered
  * path runs for any extra filter (customer / date range / payment state), a
- * short invoice-sequence term, or a search term that resolves to customers
- * (phone / name). A pure invoice-code term stays on the indexed by_code path. */
+ * short invoice sequence, an invoice plus phone, or a term that resolves to
+ * customers. A pure invoice code stays on the indexed by_code path. */
 async function resolveListRouting(
   ctx: { db: QueryCtx["db"] },
   args: SaleListFilters,
 ): Promise<{
   matchedCustomerIds: Set<Id<"customers">>;
+  exactInvoice: string | undefined;
   useFilteredPath: boolean;
 }> {
   const term = args.search?.trim().toLowerCase() ?? "";
-  const matchedCustomerIds = new Set(await customersMatchingTerm(ctx, term));
+  // An invoice followed by a phone (with a space or " + " between them)
+  // means both must match the same order.
+  const combined = /^(\d{8}-\d{3,})(?:\s+\+\s+|\s+)([+()\d.\s-]+)$/.exec(term);
+  const exactInvoice = combined?.[1];
+  const customerTerm = combined?.[2]?.trim() ?? term;
+  // Leave the 1–3 digit shortcut invoice-only in the main search.
+  const customers = customerTerm && !isInvoiceSequenceSearch(customerTerm)
+    ? await searchCustomers(ctx, customerTerm)
+    : [];
+  const matchedCustomerIds = new Set(customers.map((c) => c._id));
   const useFilteredPath =
+    exactInvoice !== undefined ||
     args.customerId !== undefined ||
     args.fromDay !== undefined ||
     args.toDay !== undefined ||
     args.paymentStatus !== undefined ||
     isInvoiceSequenceSearch(term) ||
     matchedCustomerIds.size > 0;
-  return { matchedCustomerIds, useFilteredPath };
+  return { matchedCustomerIds, exactInvoice, useFilteredPath };
 }
 
 /** Select the orders before computing money or joining display fields. */
@@ -1139,7 +1173,9 @@ async function filteredSales(
   ctx: { db: QueryCtx["db"] },
   args: SaleListFilters,
   matchedCustomerIds: Set<Id<"customers">>,
+  exactInvoice: string | undefined,
 ): Promise<Doc<"sales">[]> {
+  if (exactInvoice !== undefined && matchedCustomerIds.size === 0) return [];
   const term = args.search?.trim().toLowerCase() ?? "";
   const shop = await getShop(ctx);
   // [fromMs, toMs) in the shop timezone: fromDay = start of that day, toDay
@@ -1154,11 +1190,17 @@ async function filteredSales(
     args.toDay !== undefined
       ? dayRange(args.toDay, shop.timezone).to
       : (selectedDay?.to ?? null);
-  const customerIds = args.customerId === undefined
-    ? matchedCustomerIds
-    : [args.customerId];
+  const selectedIds = args.customerId === undefined
+    ? undefined
+    : await selectedCustomerIds(ctx, args.customerId);
+  const customerIds = selectedIds ?? matchedCustomerIds;
   const byId = new Map<Id<"sales">, Doc<"sales">>();
-  if (args.customerId !== undefined || matchedCustomerIds.size > 0) {
+  if (exactInvoice !== undefined) {
+    const invoices = ctx.db.query("sales").withIndex("by_code", (q) =>
+      q.eq("code", exactInvoice),
+    );
+    for await (const sale of invoices) byId.set(sale._id, sale);
+  } else if (args.customerId !== undefined || matchedCustomerIds.size > 0) {
     for (const customerId of customerIds) {
       const history = ctx.db.query("sales").withIndex("by_customer_createdAt", (q) => {
         const range = q.eq("customerId", customerId);
@@ -1194,13 +1236,15 @@ async function filteredSales(
   for (const sale of byId.values()) {
     if (fromMs !== null && sale.createdAt < fromMs) continue;
     if (toMs !== null && sale.createdAt >= toMs) continue;
-    if (args.customerId !== undefined && sale.customerId !== args.customerId)
+    if (selectedIds && !selectedIds.has(sale.customerId))
       continue;
     if (args.status !== undefined && sale.status !== args.status) continue;
     if (args.channelId !== undefined && sale.salesChannelId !== args.channelId)
       continue;
-    if (!saleCodeMatches(sale.code, term) && !matchedCustomerIds.has(sale.customerId))
+    const matchesCustomer = matchedCustomerIds.has(sale.customerId);
+    if (!matchesCustomer && (exactInvoice !== undefined || !saleCodeMatches(sale.code, term))) {
       continue;
+    }
     // Drafts are unfinished orders and cancelled rows show no payment badge
     // ("—") — neither belongs in a paid/unpaid view.
     if (
@@ -1244,12 +1288,12 @@ export const list = query({
   handler: async (ctx, args) => {
     await requireUser(ctx);
     // The filtered path uses the same offset cursor as listUnpaid.
-    const { matchedCustomerIds, useFilteredPath } = await resolveListRouting(
+    const { matchedCustomerIds, exactInvoice, useFilteredPath } = await resolveListRouting(
       ctx,
       args,
     );
     if (useFilteredPath) {
-      let sales = await filteredSales(ctx, args, matchedCustomerIds);
+      let sales = await filteredSales(ctx, args, matchedCustomerIds, exactInvoice);
       if (args.paymentStatus !== undefined) {
         const matching = [];
         for (const sale of sales) {
@@ -1404,12 +1448,12 @@ export const summary = query({
   handler: async (ctx, args) => {
     await requireUser(ctx);
     // Same routing and filters as list — the cards always match the list.
-    const { matchedCustomerIds, useFilteredPath } = await resolveListRouting(
+    const { matchedCustomerIds, exactInvoice, useFilteredPath } = await resolveListRouting(
       ctx,
       args,
     );
     if (useFilteredPath) {
-      const sales = await filteredSales(ctx, args, matchedCustomerIds);
+      const sales = await filteredSales(ctx, args, matchedCustomerIds, exactInvoice);
       let count = 0;
       let total = 0;
       let paid = 0;

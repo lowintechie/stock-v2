@@ -17,8 +17,8 @@ import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { cn, t, comboboxLabel } from "@/lib/utils";
 
-// Customer filter for the sales list — server-side search (name/phone
-// prefix, debounced), same pattern as the POS customer step. Value is
+// Customer filter for the sales list — server-side search includes historical
+// customer records when typing. Value is
 // "all" or a customer id; picking clears back to all.
 
 export function CustomerFilter({
@@ -40,10 +40,16 @@ export function CustomerFilter({
     return () => clearTimeout(timer);
   }, [query]);
 
-  const customers = useQuery(
+  const term = debouncedQuery.trim();
+  const activeCustomers = useQuery(
     api.customers.listActive,
-    user == null ? "skip" : { search: debouncedQuery.trim() || undefined }
+    user == null || term ? "skip" : {},
   );
+  const searchedCustomers = useQuery(
+    api.sales.searchFilterCustomers,
+    user == null || !term ? "skip" : { search: term },
+  );
+  const customers = term ? searchedCustomers : activeCustomers;
 
   const selectedCustomer = useQuery(
     api.customers.get,
@@ -107,6 +113,7 @@ export function CustomerFilter({
 
   const isInitialLoading =
     value !== "all" && !labelCache.has(value) && selectedCustomer === undefined;
+  const itemValues = useMemo(() => items.map((item) => item.value), [items]);
 
   if (isInitialLoading) {
     return (
@@ -118,7 +125,7 @@ export function CustomerFilter({
 
   return (
     <Combobox
-      items={items}
+      items={itemValues}
       filter={null}
       itemToStringLabel={comboboxLabel(labelCache)}
       value={value === "all" ? null : value}
