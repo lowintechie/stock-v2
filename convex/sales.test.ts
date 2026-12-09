@@ -323,6 +323,84 @@ describe("sales.checkout", () => {
     }
   });
 
+  test("finds local phone searches across Cambodian country-code formats", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const phones = ["0880000001", "880000001", "855880000001", "00855880000001"];
+    const customerIds = await t.run(async (ctx) =>
+      Promise.all(phones.map((phone) => ctx.db.insert("customers", {
+        name: "Test customer",
+        nameLower: "test customer",
+        phone,
+        active: true,
+      }))),
+    );
+    const saleIds = [];
+    for (const customerId of customerIds) {
+      const result = await createSale(t, ids, [{ variantId: ids.variantM, qty: 1 }], {
+        customerId,
+      });
+      saleIds.push(result.sale._id);
+    }
+
+    for (const search of ["0880000001", "+855 88 000 0001", "00855880000001"]) {
+      const { page } = await t.query(api.sales.list, {
+        paginationOpts: { numItems: 20, cursor: null },
+        search,
+      });
+      expect(page.map((row) => row.sale._id).sort()).toEqual([...saleIds].sort());
+      expect((await t.query(api.sales.summary, { search })).count).toBe(4);
+    }
+  });
+
+  test("finds older orders by phone, name, and selected customer past the recent window", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const olderDay = "2026-01-01";
+    const olderTime = Date.UTC(2026, 0, 1, 4);
+    const olderSaleId = await t.run(async (ctx) => {
+      const fields = {
+        customerId: ids.customerId,
+        salesChannelId: ids.channelId,
+        userId: ids.userId,
+        status: "confirmed" as const,
+        discount: 0,
+        deliveryFee: 0,
+        deliveryCost: 0,
+      };
+      const old = await ctx.db.insert("sales", {
+        ...fields, code: "20260101-001", createdAt: olderTime,
+      });
+      for (let i = 0; i < 251; i++) {
+        await ctx.db.insert("sales", {
+          ...fields, code: `20261201-${i + 1}`, createdAt: Date.UTC(2026, 11, 1, 4) + i,
+        });
+      }
+      return old;
+    });
+
+    for (const filters of [{ search: "010000001" }, { search: "dara" }, { customerId: ids.customerId }]) {
+      const first = await t.query(api.sales.list, {
+        ...filters, paginationOpts: { numItems: 100, cursor: null },
+      });
+      expect(first.total).toBe(252);
+      const second = await t.query(api.sales.list, {
+        ...filters, paginationOpts: { numItems: 100, cursor: first.continueCursor },
+      });
+      const third = await t.query(api.sales.list, {
+        ...filters, paginationOpts: { numItems: 100, cursor: second.continueCursor },
+      });
+      expect(third.page.at(-1)?.sale._id).toBe(olderSaleId);
+      expect(third.continueCursor).toBe("");
+      const dateFilters = { ...filters, fromDay: olderDay, toDay: olderDay };
+      const earlier = await t.query(api.sales.list, {
+        ...dateFilters, paginationOpts: { numItems: 20, cursor: null },
+      });
+      expect(earlier.page.map((row) => row.sale._id)).toEqual([olderSaleId]);
+      expect((await t.query(api.sales.summary, dateFilters)).count).toBe(1);
+    }
+  });
+
   test("finds every sale by the customer name", async () => {
     const t = convexTest(schema, modules);
     const ids = await seed(t);

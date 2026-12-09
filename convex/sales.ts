@@ -996,16 +996,7 @@ export async function toListRow(
   };
 }
 
-// Extra list filters (customer / date range / payment state). No single
-// index can express "customer AND status AND date range" — and payment state
-// can't be indexed at all: it lives in the payments table and is derived on
-// read. So when ANY of these is set, the list routes through a bounded-window
-// scan modeled on listUnpaid: the 250 most recent of each status, money
-// computed per row, filtered in memory. Same tradeoff as listUnpaid: rows
-// older than the window are invisible to the filter. At single-shop scale
-// the window covers far more than any real backlist, and the summary cards
-// (see summary below) read the same filtered set, so the list and the cards
-// always agree.
+// Recent-window fallback for filters without a customer history to read.
 const FILTER_SCAN = 250;
 
 const ALL_SALE_STATUSES: Doc<"sales">["status"][] = [
@@ -1052,7 +1043,17 @@ function saleCodeMatches(code: string, term: string): boolean {
 // phone search is an indexed lookup, never a scan of the sales table.
 const CUSTOMER_MATCH_LIMIT = 25;
 
-/** Resolve phone/name prefixes, also matching the exact legacy phone format. */
+/** Complete Cambodian numbers can be stored with a local or country prefix. */
+function equivalentPhoneNumbers(phone: string, hasPlus: boolean): string[] {
+  const international = /^(?:00)?855([1-9]\d{7,8})$/.exec(phone);
+  const local = hasPlus ? null : /^0?([1-9]\d{7,8})$/.exec(phone);
+  const subscriber = international?.[1] ?? local?.[1];
+  if (!subscriber) return [];
+  const formats = [`0${subscriber}`, subscriber, `855${subscriber}`, `00855${subscriber}`];
+  return [phone, ...formats.filter((candidate) => candidate !== phone)];
+}
+
+/** Resolve phone/name prefixes, also matching exact alternate phone formats. */
 async function customersMatchingTerm(
   ctx: { db: QueryCtx["db"] },
   term: string,
@@ -1075,29 +1076,26 @@ async function customersMatchingTerm(
     return rows.map((c) => c._id);
   }
 
-  // Older customer records dropped the local leading zero. Look up the
-  // alternate form exactly for complete local numbers so it doesn't broaden
-  // partial searches or pull in a different number with the same prefix.
-  const alternate = /^0[1-9]\d{7,8}$/.test(phoneTerm)
-    ? phoneTerm.slice(1)
-    : /^[1-9]\d{7,8}$/.test(phoneTerm) && !rawTerm.startsWith("+")
-      ? `0${phoneTerm}`
-      : null;
-  const [prefixMatches, alternateMatches] = await Promise.all([
+  // Try equivalent complete numbers exactly, keeping the existing prefix
+  // search on the entered digits. Prioritize exact hits within the limit.
+  const [prefixMatches, exactMatches] = await Promise.all([
     ctx.db
       .query("customers")
       .withIndex("by_phone", (q) =>
         q.gte("phone", phoneTerm).lt("phone", `${phoneTerm}￿`),
       )
       .take(CUSTOMER_MATCH_LIMIT),
-    alternate === null
-      ? []
-      : ctx.db
+    Promise.all(
+      equivalentPhoneNumbers(phoneTerm, rawTerm.startsWith("+")).map((phone) =>
+        ctx.db
           .query("customers")
-          .withIndex("by_phone", (q) => q.eq("phone", alternate))
+          .withIndex("by_phone", (q) => q.eq("phone", phone))
           .take(CUSTOMER_MATCH_LIMIT),
+      ),
+    ),
   ]);
-  return [...prefixMatches, ...alternateMatches].map((c) => c._id);
+  const ids = [...exactMatches.flat(), ...prefixMatches].map((c) => c._id);
+  return [...new Set(ids)].slice(0, CUSTOMER_MATCH_LIMIT);
 }
 
 /** Derived payment state of a row: paid when nothing is left, unpaid when
@@ -1136,25 +1134,12 @@ async function resolveListRouting(
   return { matchedCustomerIds, useFilteredPath };
 }
 
-/**
- * The filtered sale list rows for the extra-filter path (any of customerId /
- * fromDay / toDay / paymentStatus set, or a phone/name search). Sourcing:
- * the 250 most recent of each status via by_status_createdAt PLUS every
- * matched customer's own orders via by_customer_createdAt — a customer search
- * shows their whole history, not just what falls inside the recent window.
- * Money per order via toListRow (indexed by_sale reads), filtered in memory.
- * No index can express payment status, so the window is the tradeoff — same
- * as listUnpaid. Filter order: date range → customer → status → channel →
- * invoice code or customer match → payment state. Drafts are unfinished
- * orders and never appear as paid / unpaid rows, so a payment filter excludes
- * them (cancelled rows keep remaining = 0 and stay, whichever state they
- * compute to).
- */
-async function filteredRows(
+/** Select the orders before computing money or joining display fields. */
+async function filteredSales(
   ctx: { db: QueryCtx["db"] },
   args: SaleListFilters,
   matchedCustomerIds: Set<Id<"customers">>,
-): Promise<Awaited<ReturnType<typeof toListRow>>[]> {
+): Promise<Doc<"sales">[]> {
   const term = args.search?.trim().toLowerCase() ?? "";
   const shop = await getShop(ctx);
   // [fromMs, toMs) in the shop timezone: fromDay = start of that day, toDay
@@ -1169,29 +1154,44 @@ async function filteredRows(
     args.toDay !== undefined
       ? dayRange(args.toDay, shop.timezone).to
       : (selectedDay?.to ?? null);
-  const batches = await Promise.all(
-    ALL_SALE_STATUSES.map((status) =>
-      ctx.db
-        .query("sales")
-        .withIndex("by_status_createdAt", (q) => q.eq("status", status))
-        .order("desc")
-        .take(FILTER_SCAN),
-    ),
-  );
-  const byId = new Map(batches.flat().map((sale) => [sale._id, sale]));
-  for (const customerId of matchedCustomerIds) {
-    const own = await ctx.db
-      .query("sales")
-      .withIndex("by_customer_createdAt", (q) =>
-        q.eq("customerId", customerId),
-      )
-      .order("desc")
-      .take(FILTER_SCAN);
-    for (const sale of own) byId.set(sale._id, sale);
+  const customerIds = args.customerId === undefined
+    ? matchedCustomerIds
+    : [args.customerId];
+  const byId = new Map<Id<"sales">, Doc<"sales">>();
+  if (args.customerId !== undefined || matchedCustomerIds.size > 0) {
+    for (const customerId of customerIds) {
+      const history = ctx.db.query("sales").withIndex("by_customer_createdAt", (q) => {
+        const range = q.eq("customerId", customerId);
+        if (fromMs !== null && toMs !== null) {
+          return range.gte("createdAt", fromMs).lt("createdAt", toMs);
+        }
+        if (fromMs !== null) return range.gte("createdAt", fromMs);
+        if (toMs !== null) return range.lt("createdAt", toMs);
+        return range;
+      });
+      for await (const sale of history) byId.set(sale._id, sale);
+    }
+    // Free text can match both customer records and an invoice-code prefix.
+    if (args.customerId === undefined && term) {
+      const invoices = ctx.db.query("sales").withIndex("by_code", (q) =>
+        q.gte("code", term).lt("code", `${term}￿`),
+      );
+      for await (const sale of invoices) byId.set(sale._id, sale);
+    }
+  } else {
+    const batches = await Promise.all(
+      ALL_SALE_STATUSES.map((status) =>
+        ctx.db
+          .query("sales")
+          .withIndex("by_status_createdAt", (q) => q.eq("status", status))
+          .order("desc")
+          .take(FILTER_SCAN),
+      ),
+    );
+    for (const sale of batches.flat()) byId.set(sale._id, sale);
   }
-  const merged = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
-  const rows = [];
-  for (const sale of merged) {
+  const sales = [];
+  for (const sale of byId.values()) {
     if (fromMs !== null && sale.createdAt < fromMs) continue;
     if (toMs !== null && sale.createdAt >= toMs) continue;
     if (args.customerId !== undefined && sale.customerId !== args.customerId)
@@ -1209,16 +1209,9 @@ async function filteredRows(
     ) {
       continue;
     }
-    const row = await toListRow(ctx, sale);
-    if (
-      args.paymentStatus !== undefined &&
-      paymentStateOf(row) !== args.paymentStatus
-    ) {
-      continue;
-    }
-    rows.push(row);
+    sales.push(sale);
   }
-  return rows;
+  return sales.sort((a, b) => b.createdAt - a.createdAt || b._creationTime - a._creationTime);
 }
 
 // T12 — the sales list. Filters are index-driven: full order-code prefix
@@ -1227,9 +1220,8 @@ async function filteredRows(
 // Money is computed per page row — pages are ≤100 and every read is an
 // indexed by_sale lookup, so this stays cheap. An empty continueCursor
 // signals "no more pages" to the client. Customer / date-range / payment
-// state filters can't be indexed (payment state lives in the payments
-// table) — when any of those is set, the handler routes through the
-// bounded-window scan above instead.
+// state filters route through filteredSales; customer reads use their own
+// order index while payment state is derived from the payments table.
 export const list = query({
   args: {
     paginationOpts: paginationOptsValidator,
@@ -1251,28 +1243,36 @@ export const list = query({
   }),
   handler: async (ctx, args) => {
     await requireUser(ctx);
-    // Extra filters (customer / date range / payment state) and phone/name
-    // search can't be expressed by any single index — see filteredRows. When
-    // any of them applies, route through the filtered path; pagination is the
-    // same manual offset-cursor as listUnpaid. With none of them set, the
-    // indexed paths below run unchanged.
+    // The filtered path uses the same offset cursor as listUnpaid.
     const { matchedCustomerIds, useFilteredPath } = await resolveListRouting(
       ctx,
       args,
     );
     if (useFilteredPath) {
-      const rows = await filteredRows(ctx, args, matchedCustomerIds);
+      let sales = await filteredSales(ctx, args, matchedCustomerIds);
+      if (args.paymentStatus !== undefined) {
+        const matching = [];
+        for (const sale of sales) {
+          if (paymentStateOf(await moneyRow(ctx, sale)) === args.paymentStatus) {
+            matching.push(sale);
+          }
+        }
+        sales = matching;
+      }
       const offset = args.paginationOpts.cursor
         ? Math.max(0, Number(args.paginationOpts.cursor) || 0)
         : 0;
-      const page = rows.slice(offset, offset + args.paginationOpts.numItems);
+      const page = await Promise.all(
+        sales.slice(offset, offset + args.paginationOpts.numItems)
+          .map((sale) => toListRow(ctx, sale)),
+      );
       return {
         page,
         continueCursor:
-          offset + page.length < rows.length
+          offset + page.length < sales.length
             ? String(offset + page.length)
             : "",
-        total: rows.length,
+        total: sales.length,
       };
     }
     const term = args.search?.trim().toLowerCase() ?? "";
@@ -1378,8 +1378,8 @@ export const listUnpaid = query({
 
 // T20/T12 — the summary cards above the sales list (Sales count / Total /
 // Paid / Due). Aggregates EXACTLY the set the list shows for the same
-// filters: the extra-filter path shares filteredRows with list (same
-// bounded window, same in-memory filters); the index-only path collects the
+// filters: the extra-filter path shares filteredSales with list;
+// the index-only path collects the
 // FULL matching set — list pages only the visible window, the cards count
 // everything the list would page through. All money integer cents.
 export const summary = query({
@@ -1409,12 +1409,16 @@ export const summary = query({
       args,
     );
     if (useFilteredPath) {
-      const rows = await filteredRows(ctx, args, matchedCustomerIds);
+      const sales = await filteredSales(ctx, args, matchedCustomerIds);
       let count = 0;
       let total = 0;
       let paid = 0;
       let due = 0;
-      for (const row of rows) {
+      for (const sale of sales) {
+        const row = await moneyRow(ctx, sale);
+        if (args.paymentStatus !== undefined && paymentStateOf(row) !== args.paymentStatus) {
+          continue;
+        }
         count++;
         total += row.total;
         paid += row.paid;
