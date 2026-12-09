@@ -1052,9 +1052,7 @@ function saleCodeMatches(code: string, term: string): boolean {
 // phone search is an indexed lookup, never a scan of the sales table.
 const CUSTOMER_MATCH_LIMIT = 25;
 
-/** The customer ids a search term points at: normalized-phone prefix or
- * nameLower prefix, same lookup rules as the customer lists. Empty term or
- * no match -> empty list. */
+/** Resolve phone/name prefixes, also matching the exact legacy phone format. */
 async function customersMatchingTerm(
   ctx: { db: QueryCtx["db"] },
   term: string,
@@ -1067,16 +1065,39 @@ async function customersMatchingTerm(
   const phoneTerm = /^[+()0-9.\s-]+$/.test(rawTerm)
     ? normalizePhone(rawTerm)
     : "";
-  const build = () =>
-    phoneTerm
-      ? ctx.db.query("customers").withIndex("by_phone", (q) =>
-          q.gte("phone", phoneTerm).lt("phone", `${phoneTerm}￿`),
-        )
-      : ctx.db.query("customers").withIndex("by_nameLower", (q) =>
-          q.gte("nameLower", rawTerm).lt("nameLower", `${rawTerm}￿`),
-        );
-  const rows = await build().take(CUSTOMER_MATCH_LIMIT);
-  return rows.map((c) => c._id);
+  if (!phoneTerm) {
+    const rows = await ctx.db
+      .query("customers")
+      .withIndex("by_nameLower", (q) =>
+        q.gte("nameLower", rawTerm).lt("nameLower", `${rawTerm}￿`),
+      )
+      .take(CUSTOMER_MATCH_LIMIT);
+    return rows.map((c) => c._id);
+  }
+
+  // Older customer records dropped the local leading zero. Look up the
+  // alternate form exactly for complete local numbers so it doesn't broaden
+  // partial searches or pull in a different number with the same prefix.
+  const alternate = /^0[1-9]\d{7,8}$/.test(phoneTerm)
+    ? phoneTerm.slice(1)
+    : /^[1-9]\d{7,8}$/.test(phoneTerm) && !rawTerm.startsWith("+")
+      ? `0${phoneTerm}`
+      : null;
+  const [prefixMatches, alternateMatches] = await Promise.all([
+    ctx.db
+      .query("customers")
+      .withIndex("by_phone", (q) =>
+        q.gte("phone", phoneTerm).lt("phone", `${phoneTerm}￿`),
+      )
+      .take(CUSTOMER_MATCH_LIMIT),
+    alternate === null
+      ? []
+      : ctx.db
+          .query("customers")
+          .withIndex("by_phone", (q) => q.eq("phone", alternate))
+          .take(CUSTOMER_MATCH_LIMIT),
+  ]);
+  return [...prefixMatches, ...alternateMatches].map((c) => c._id);
 }
 
 /** Derived payment state of a row: paid when nothing is left, unpaid when

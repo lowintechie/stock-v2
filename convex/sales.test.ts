@@ -286,6 +286,43 @@ describe("sales.checkout", () => {
     expect(summary.count).toBe(2);
   });
 
+  test("finds orders linked to both current and legacy phone records", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const [legacyCustomerId, otherCustomerId] = await t.run(async (ctx) => {
+      return await Promise.all(
+        ["10000001", "100000019"].map((phone) =>
+          ctx.db.insert("customers", {
+            name: "Another customer record",
+            nameLower: "another customer record",
+            phone,
+            active: true,
+          }),
+        ),
+      );
+    });
+    const current = await createSale(t, ids, [{ variantId: ids.variantM, qty: 1 }]);
+    const legacy = await createSale(t, ids, [{ variantId: ids.variantL, qty: 1 }], {
+      customerId: legacyCustomerId,
+    });
+    await createSale(t, ids, [{ variantId: ids.variantM, qty: 1 }], {
+      customerId: otherCustomerId,
+    });
+
+    for (const search of ["010000001", "010 000 001"]) {
+      const { page, total } = await t.query(api.sales.list, {
+        paginationOpts: { numItems: 20, cursor: null },
+        search,
+      });
+      expect(page.map((row) => row.sale._id)).toEqual(
+        expect.arrayContaining([current.sale._id, legacy.sale._id]),
+      );
+      expect(total).toBe(2);
+      const summary = await t.query(api.sales.summary, { search });
+      expect(summary.count).toBe(2);
+    }
+  });
+
   test("finds every sale by the customer name", async () => {
     const t = convexTest(schema, modules);
     const ids = await seed(t);
