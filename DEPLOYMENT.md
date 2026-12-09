@@ -56,7 +56,8 @@ CONVEX_DEPLOY_KEY=your-deploy-key
 3. **Configure build arguments:**
    - Add build arguments for environment variables that need to be available during build:
      - `NEXT_PUBLIC_CONVEX_URL`
-     - `NEXT_PUBLIC_APP_URL`
+      - `NEXT_PUBLIC_CONVEX_SITE_URL`
+      - `APP_URL`
 
 4. **Configure environment variables:**
    - Add runtime environment variables
@@ -97,7 +98,7 @@ Since Convex is a separate backend service, you need to:
    - Test the application functionality
 
 2. **Set up monitoring:**
-   - Configure health checks (already included in Dockerfile)
+    - Use `/api/health` on port `3000` for container liveness (already configured in Dockerfile and Compose). Check sign-in separately to verify Convex auth is reachable.
    - Set up alerts if needed
 
 ## Environment Variables Reference
@@ -131,7 +132,23 @@ Since Convex is a separate backend service, you need to:
 2. **Common issues:**
    - Convex connection issues
    - Missing environment variables
-   - Port conflicts
+    - Port conflicts
+
+#### Convex auth: `fetch failed`, `EAI_AGAIN`, or `ETIMEDOUT`
+
+Confirm `NEXT_PUBLIC_CONVEX_URL` (`.convex.cloud`) and `NEXT_PUBLIC_CONVEX_SITE_URL` (`.convex.site`) match the same production deployment in the Convex dashboard. Set both as Dokploy build arguments before rebuilding the image.
+
+Run this from the running app container's terminal in Dokploy to test the same outbound network path used by Next.js:
+
+```sh
+node -e 'fetch(new URL("/", process.env.NEXT_PUBLIC_CONVEX_SITE_URL), { signal: AbortSignal.timeout(10000) }).then(r => console.log("Convex site HTTP status:", r.status)).catch(e => { console.error(e.cause ?? e); process.exitCode = 1; })'
+```
+
+A `404` at `/` is fine for this connectivity check; it still confirms the host answered. `EAI_AGAIN` points to a temporary DNS lookup failure. If the request times out, check outbound HTTPS (TCP 443) and routing from the Docker network. If it works from the Dokploy host but fails from the container, focus on container DNS and egress. Repeat during an incident if the failure is intermittent.
+
+#### Next.js: `Server Reference ID did not match the expected format`
+
+Malformed values such as `x` may come from automated traffic. Check reverse-proxy access logs at the same timestamps before treating these errors as user-facing. If normal browser sessions fail after a rollout, retest in a fresh tab and verify all replicas run the same built image and the proxy/CDN isn't serving stale app responses. For rolling deployments, see [Next.js version skew protection](https://nextjs.org/docs/app/guides/self-hosting#version-skew).
 
 ### Performance Optimization
 
