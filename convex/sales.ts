@@ -16,6 +16,7 @@ import {
   requireUser,
   startOfDay,
 } from "./helpers";
+import { normalizePhone } from "./customers";
 import { variantQty } from "./stock";
 import {
   checkIdempotency,
@@ -1045,6 +1046,39 @@ function saleCodeMatches(code: string, term: string): boolean {
   return code.toLowerCase().startsWith(term);
 }
 
+// One search term can mean three things: an invoice code, a customer phone,
+// or a customer name. Phone/name resolution happens against the customer
+// indexes (by_phone / by_nameLower prefix) BEFORE any sales are read, so a
+// phone search is an indexed lookup, never a scan of the sales table.
+const CUSTOMER_MATCH_LIMIT = 25;
+
+/** The customer ids a search term points at: normalized-phone prefix or
+ * nameLower prefix, same lookup rules as the customer lists. Empty term or
+ * no match -> empty list. */
+async function customersMatchingTerm(
+  ctx: { db: QueryCtx["db"] },
+  term: string,
+): Promise<Id<"customers">[]> {
+  // A 1-3 digit term is the invoice-sequence shortcut ("002" finds the day's
+  // 002nd invoice) — keep it code-only, otherwise "012" would also pull in
+  // every customer whose phone starts with 012.
+  if (!term || isInvoiceSequenceSearch(term)) return [];
+  const rawTerm = term.toLowerCase();
+  const phoneTerm = /^[+()0-9.\s-]+$/.test(rawTerm)
+    ? normalizePhone(rawTerm)
+    : "";
+  const build = () =>
+    phoneTerm
+      ? ctx.db.query("customers").withIndex("by_phone", (q) =>
+          q.gte("phone", phoneTerm).lt("phone", `${phoneTerm}￿`),
+        )
+      : ctx.db.query("customers").withIndex("by_nameLower", (q) =>
+          q.gte("nameLower", rawTerm).lt("nameLower", `${rawTerm}￿`),
+        );
+  const rows = await build().take(CUSTOMER_MATCH_LIMIT);
+  return rows.map((c) => c._id);
+}
+
 /** Derived payment state of a row: paid when nothing is left, unpaid when
  * nothing was paid, partly_paid in between. Cancelled and draft rows are
  * excluded before this runs (see filteredRows) — cancelled would otherwise
@@ -1058,20 +1092,47 @@ function paymentStateOf(row: {
   return "partly_paid";
 }
 
+/** Routing shared by list and summary so both always agree: the filtered
+ * path runs for any extra filter (customer / date range / payment state), a
+ * short invoice-sequence term, or a search term that resolves to customers
+ * (phone / name). A pure invoice-code term stays on the indexed by_code path. */
+async function resolveListRouting(
+  ctx: { db: QueryCtx["db"] },
+  args: SaleListFilters,
+): Promise<{
+  matchedCustomerIds: Set<Id<"customers">>;
+  useFilteredPath: boolean;
+}> {
+  const term = args.search?.trim().toLowerCase() ?? "";
+  const matchedCustomerIds = new Set(await customersMatchingTerm(ctx, term));
+  const useFilteredPath =
+    args.customerId !== undefined ||
+    args.fromDay !== undefined ||
+    args.toDay !== undefined ||
+    args.paymentStatus !== undefined ||
+    isInvoiceSequenceSearch(term) ||
+    matchedCustomerIds.size > 0;
+  return { matchedCustomerIds, useFilteredPath };
+}
+
 /**
  * The filtered sale list rows for the extra-filter path (any of customerId /
- * fromDay / toDay / paymentStatus set). Bounded-window scan: the 250 most
- * recent of each status via by_status_createdAt, money per order via
- * toListRow (indexed by_sale reads), filtered in memory. No index can
- * express payment status, so the window is the tradeoff — same as listUnpaid.
- * Filter order: date range → customer → status → channel → invoice code →
- * payment state. Drafts are unfinished orders and never appear as paid /
- * unpaid rows, so a payment filter excludes them (cancelled rows keep
- * remaining = 0 and stay, whichever state they compute to).
+ * fromDay / toDay / paymentStatus set, or a phone/name search). Sourcing:
+ * the 250 most recent of each status via by_status_createdAt PLUS every
+ * matched customer's own orders via by_customer_createdAt — a customer search
+ * shows their whole history, not just what falls inside the recent window.
+ * Money per order via toListRow (indexed by_sale reads), filtered in memory.
+ * No index can express payment status, so the window is the tradeoff — same
+ * as listUnpaid. Filter order: date range → customer → status → channel →
+ * invoice code or customer match → payment state. Drafts are unfinished
+ * orders and never appear as paid / unpaid rows, so a payment filter excludes
+ * them (cancelled rows keep remaining = 0 and stay, whichever state they
+ * compute to).
  */
 async function filteredRows(
   ctx: { db: QueryCtx["db"] },
   args: SaleListFilters,
+  matchedCustomerIds: Set<Id<"customers">>,
 ): Promise<Awaited<ReturnType<typeof toListRow>>[]> {
   const term = args.search?.trim().toLowerCase() ?? "";
   const shop = await getShop(ctx);
@@ -1096,7 +1157,18 @@ async function filteredRows(
         .take(FILTER_SCAN),
     ),
   );
-  const merged = batches.flat().sort((a, b) => b.createdAt - a.createdAt);
+  const byId = new Map(batches.flat().map((sale) => [sale._id, sale]));
+  for (const customerId of matchedCustomerIds) {
+    const own = await ctx.db
+      .query("sales")
+      .withIndex("by_customer_createdAt", (q) =>
+        q.eq("customerId", customerId),
+      )
+      .order("desc")
+      .take(FILTER_SCAN);
+    for (const sale of own) byId.set(sale._id, sale);
+  }
+  const merged = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
   const rows = [];
   for (const sale of merged) {
     if (fromMs !== null && sale.createdAt < fromMs) continue;
@@ -1106,7 +1178,8 @@ async function filteredRows(
     if (args.status !== undefined && sale.status !== args.status) continue;
     if (args.channelId !== undefined && sale.salesChannelId !== args.channelId)
       continue;
-    if (!saleCodeMatches(sale.code, term)) continue;
+    if (!saleCodeMatches(sale.code, term) && !matchedCustomerIds.has(sale.customerId))
+      continue;
     // Drafts are unfinished orders and cancelled rows show no payment badge
     // ("—") — neither belongs in a paid/unpaid view.
     if (
@@ -1157,19 +1230,17 @@ export const list = query({
   }),
   handler: async (ctx, args) => {
     await requireUser(ctx);
-    // Extra filters (customer / date range / payment state) can't be
-    // expressed by any single index — see filteredRows. When any of them is
-    // set, route through the bounded-window scan; pagination is the same
-    // manual offset-cursor as listUnpaid. With none of them set, the indexed
-    // paths below run unchanged.
-    const hasExtraFilters =
-      args.customerId !== undefined ||
-      args.fromDay !== undefined ||
-      args.toDay !== undefined ||
-      args.paymentStatus !== undefined ||
-      isInvoiceSequenceSearch(args.search?.trim() ?? "");
-    if (hasExtraFilters) {
-      const rows = await filteredRows(ctx, args);
+    // Extra filters (customer / date range / payment state) and phone/name
+    // search can't be expressed by any single index — see filteredRows. When
+    // any of them applies, route through the filtered path; pagination is the
+    // same manual offset-cursor as listUnpaid. With none of them set, the
+    // indexed paths below run unchanged.
+    const { matchedCustomerIds, useFilteredPath } = await resolveListRouting(
+      ctx,
+      args,
+    );
+    if (useFilteredPath) {
+      const rows = await filteredRows(ctx, args, matchedCustomerIds);
       const offset = args.paginationOpts.cursor
         ? Math.max(0, Number(args.paginationOpts.cursor) || 0)
         : 0;
@@ -1311,15 +1382,13 @@ export const summary = query({
   }),
   handler: async (ctx, args) => {
     await requireUser(ctx);
-    const hasExtraFilters =
-      args.customerId !== undefined ||
-      args.fromDay !== undefined ||
-      args.toDay !== undefined ||
-      args.paymentStatus !== undefined ||
-      isInvoiceSequenceSearch(args.search?.trim() ?? "");
-    if (hasExtraFilters) {
-      // Same bounded window + filters as list — the cards match the list.
-      const rows = await filteredRows(ctx, args);
+    // Same routing and filters as list — the cards always match the list.
+    const { matchedCustomerIds, useFilteredPath } = await resolveListRouting(
+      ctx,
+      args,
+    );
+    if (useFilteredPath) {
+      const rows = await filteredRows(ctx, args, matchedCustomerIds);
       let count = 0;
       let total = 0;
       let paid = 0;

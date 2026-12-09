@@ -160,11 +160,12 @@ async function createSale(
     deliveryFee?: number;
     discount?: number;
     idempotencyKey?: string;
+    customerId?: Id<"customers">;
   } = {},
 ) {
   return await t.mutation(api.sales.checkout, {
     idempotencyKey: extra.idempotencyKey ?? requestKey("checkout"),
-    customerId: ids.customerId,
+    customerId: extra.customerId ?? ids.customerId,
     salesChannelId: ids.channelId,
     discount: extra.discount ?? 0,
     deliveryFee: extra.deliveryFee ?? 0,
@@ -242,6 +243,63 @@ describe("sales.checkout", () => {
 
     const summary = await t.query(api.sales.summary, { search: "002" });
     expect(summary.count).toBe(1);
+  });
+
+  test("finds every sale by the customer phone", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const first = await createSale(t, ids, [{ variantId: ids.variantM, qty: 1 }]);
+    const second = await createSale(t, ids, [
+      { variantId: ids.variantL, qty: 1 },
+    ]);
+    // A second customer proves the search is scoped to the phone, not
+    // "everything with no code match".
+    const otherCustomerId = await t.run(async (ctx) =>
+      ctx.db.insert("customers", {
+        name: "Other",
+        nameLower: "other",
+        phone: "099111222",
+        active: true,
+      }),
+    );
+    await createSale(t, ids, [{ variantId: ids.variantM, qty: 1 }], {
+      customerId: otherCustomerId,
+    });
+
+    const result = await t.query(api.sales.list, {
+      paginationOpts: { numItems: 20, cursor: null },
+      search: "010000001",
+    });
+    expect(result.page.map((row) => row.sale._id).sort()).toEqual(
+      [first.sale._id, second.sale._id].sort(),
+    );
+
+    const formatted = await t.query(api.sales.list, {
+      paginationOpts: { numItems: 20, cursor: null },
+      search: "010 000 001",
+    });
+    expect(formatted.page.map((row) => row.sale._id).sort()).toEqual(
+      [first.sale._id, second.sale._id].sort(),
+    );
+
+    const summary = await t.query(api.sales.summary, { search: "010000001" });
+    expect(summary.count).toBe(2);
+  });
+
+  test("finds every sale by the customer name", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    await createSale(t, ids, [{ variantId: ids.variantM, qty: 1 }]);
+    await createSale(t, ids, [{ variantId: ids.variantL, qty: 1 }]);
+
+    const result = await t.query(api.sales.list, {
+      paginationOpts: { numItems: 20, cursor: null },
+      search: "dara",
+    });
+    expect(result.total).toBe(2);
+
+    const summary = await t.query(api.sales.summary, { search: "dara" });
+    expect(summary.count).toBe(2);
   });
 });
 
