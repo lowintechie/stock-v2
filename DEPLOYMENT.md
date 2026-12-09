@@ -21,7 +21,7 @@ NEXT_PUBLIC_CONVEX_SITE_URL=https://your-convex-deployment.convex.site
 NEXT_PUBLIC_APP_URL=https://your-domain.com
 
 # Optional (for Convex authentication)
-CONVEX_DEPLOY_KEY=your-deploy-key
+CONVEX_DEPLOY_KEY=your-deploy-keys
 ```
 
 ### 2. Deploy with Dokploy
