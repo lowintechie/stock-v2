@@ -24,6 +24,53 @@ vi.mock("./auth", () => ({
 
 const modules = import.meta.glob("./**/*.ts");
 
+test("pages through mixed adjustment history and filters in the shop timezone", async () => {
+  const t = convexTest(schema, modules);
+  const { userId, activeVariantId } = await seed(t);
+  const localMidnight = Date.UTC(2026, 9, 30, 17);
+  await t.run(async (ctx) => {
+    await ctx.db.insert("shop", {
+      name: "Test shop", currency: "USD", exchangeRate: 4000,
+      timezone: "Asia/Phnom_Penh", language: "en", deliveryEnabled: false,
+    });
+    for (let i = 0; i < 27; i++) {
+      await ctx.db.insert("stockLedger", {
+        userId, variantId: activeVariantId, delta: 1, ts: localMidnight + i,
+        note: String(i), reason: i % 2 === 0 ? "adjustment" : "stocktake",
+      });
+    }
+    for (const [ts, reason, note] of [
+      [localMidnight - 1, "adjustment", "prior day"],
+      [localMidnight + 86_400_000, "stocktake", "next day"],
+      [localMidnight + 30, "purchase", "unrelated"],
+    ] as const) {
+      await ctx.db.insert("stockLedger", { userId, variantId: activeVariantId, delta: 1, ts, reason, note });
+    }
+  });
+
+  const dates = { fromDay: "2026-10-31", toDay: "2026-10-31" };
+  const first = await t.query(api.adjustments.history, {
+    ...dates, paginationOpts: { numItems: 20, cursor: null },
+  });
+  expect(first.page).toHaveLength(20);
+  expect(first.isDone).toBe(false);
+  expect(first.page[0]).toMatchObject({ row: { note: "26" }, userName: "Adjustment Tester" });
+  const second = await t.query(api.adjustments.history, {
+    ...dates, paginationOpts: { numItems: 20, cursor: first.continueCursor },
+  });
+  expect(second.isDone).toBe(true);
+  expect([...first.page, ...second.page].map(({ row }) => row.note)).toEqual(
+    Array.from({ length: 27 }, (_, index) => String(26 - index)),
+  );
+  const allStocktakes = await t.query(api.adjustments.history, {
+    reason: "stocktake", paginationOpts: { numItems: 14, cursor: null },
+  });
+  expect(allStocktakes.isDone).toBe(true);
+  expect(allStocktakes.page.map(({ row }) => row.note)).toEqual([
+    "next day", ...Array.from({ length: 13 }, (_, index) => String(25 - 2 * index)),
+  ]);
+});
+
 type TestContext = ReturnType<typeof convexTest>;
 type ExpectedMovement = {
   delta: number;

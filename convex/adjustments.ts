@@ -1,14 +1,18 @@
 import { ConvexError, v } from "convex/values";
+import { paginationOptsValidator, paginationResultValidator } from "convex/server";
+import { mergedStream, stream } from "convex-helpers/server/stream";
 
 import type { Doc, Id } from "./_generated/dataModel";
 import { mutation, query } from "./_generated/server";
-import { assertDelta, assertQty, normalizeName, requireUser } from "./helpers";
+import type { QueryCtx } from "./_generated/server";
+import { assertDelta, assertQty, getShop, normalizeName, requireUser } from "./helpers";
 import {
   checkIdempotency,
   recordIdempotency,
   replayStockLedgerId,
 } from "./idempotency";
-import { updateAvgCost, variantLabel } from "./sales";
+import { dayRange, updateAvgCost, variantLabel } from "./sales";
+import schema from "./schema";
 import { variantQty } from "./stock";
 import {
   adjustmentHistoryItem,
@@ -352,38 +356,94 @@ export const recentChanges = query({
       .sort((a, b) => b.ts - a.ts)
       .slice(0, 20);
 
-    // Deduped batch joins: variants → products, users.
-    const variants = await Promise.all(
-      [...new Set(rows.map((r) => r.variantId))].map((id) => ctx.db.get(id)),
-    );
-    const variantById = new Map(
-      variants.filter((v) => v !== null).map((v) => [v._id, v] as const),
-    );
-    const products = await Promise.all(
-      [...new Set([...variantById.values()].map((v) => v.productId))].map(
-        (id) => ctx.db.get(id),
-      ),
-    );
-    const productById = new Map(
-      products.filter((p) => p !== null).map((p) => [p._id, p] as const),
-    );
-    const users = await Promise.all(
-      [...new Set(rows.map((r) => r.userId))].map((id) => ctx.db.get(id)),
-    );
-    const nameById = new Map(
-      users.filter((u) => u !== null).map((u) => [u._id, u.name] as const),
-    );
-
-    return rows.map((row) => {
-      const variant = variantById.get(row.variantId);
-      return {
-        row,
-        label: variantLabel(
-          variant ? (productById.get(variant.productId) ?? null) : null,
-          variant ?? null,
-        ),
-        userName: nameById.get(row.userId) ?? "—",
-      };
-    });
+    return await joinHistory(ctx, rows);
   },
 });
+
+function validateHistoryDay(day: string | undefined) {
+  if (day === undefined) return;
+  const ts = Date.parse(`${day}T00:00:00Z`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(ts) ||
+      new Date(ts).toISOString().slice(0, 10) !== day) {
+    throw new ConvexError({ code: "INVALID_INPUT", message: "Enter a valid date." });
+  }
+}
+
+export const history = query({
+  args: {
+    paginationOpts: paginationOptsValidator,
+    reason: v.optional(v.union(v.literal("adjustment"), v.literal("stocktake"))),
+    fromDay: v.optional(v.string()),
+    toDay: v.optional(v.string()),
+  },
+  returns: paginationResultValidator(adjustmentHistoryItem),
+  handler: async (ctx, args) => {
+    await requireUser(ctx);
+    const { fromDay, toDay, paginationOpts } = args;
+    validateHistoryDay(fromDay);
+    validateHistoryDay(toDay);
+    if (fromDay && toDay && fromDay > toDay) {
+      throw new ConvexError({ code: "INVALID_INPUT", message: "The start date must be on or before the end date." });
+    }
+    if (!Number.isInteger(paginationOpts.numItems) || paginationOpts.numItems < 1 || paginationOpts.numItems > 100) {
+      throw new ConvexError({ code: "INVALID_INPUT", message: "Page size must be between 1 and 100." });
+    }
+    const timezone = fromDay || toDay ? (await getShop(ctx)).timezone : undefined;
+    const from = fromDay && timezone ? dayRange(fromDay, timezone).from : undefined;
+    const to = toDay && timezone
+      ? dayRange(new Date(Date.parse(`${toDay}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10), timezone).from
+      : undefined;
+    const byReason = (reason: "adjustment" | "stocktake") =>
+      stream(ctx.db, schema).query("stockLedger").withIndex("by_reason_ts", (q) => {
+        const range = q.eq("reason", reason);
+        if (from !== undefined && to !== undefined) return range.gte("ts", from).lt("ts", to);
+        if (from !== undefined) return range.gte("ts", from);
+        if (to !== undefined) return range.lt("ts", to);
+        return range;
+      }).order("desc");
+    const rows = args.reason ? byReason(args.reason)
+      : mergedStream([byReason("adjustment"), byReason("stocktake")], ["ts"]);
+    const result = await rows.paginate(paginationOpts);
+    // A full stream page may end exactly on the last record. Peek once so
+    // the Next button cannot lead to an empty page in that case.
+    const [page, next] = await Promise.all([
+      joinHistory(ctx, result.page),
+      !result.isDone && !paginationOpts.endCursor && result.page.length === paginationOpts.numItems
+        ? rows.paginate({ numItems: 1, cursor: result.continueCursor })
+        : undefined,
+    ]);
+    return { ...result, page, isDone: result.isDone || next?.page.length === 0 };
+  },
+});
+
+// Join only the visible rows, deduping stock variants, products, and staff.
+async function joinHistory(ctx: QueryCtx, rows: Doc<"stockLedger">[]) {
+  const [variants, users] = await Promise.all([
+    Promise.all([...new Set(rows.map((r) => r.variantId))].map((id) => ctx.db.get(id))),
+    Promise.all([...new Set(rows.map((r) => r.userId))].map((id) => ctx.db.get(id))),
+  ]);
+  const variantById = new Map(
+    variants.filter((v) => v !== null).map((v) => [v._id, v] as const),
+  );
+  const products = await Promise.all(
+    [...new Set([...variantById.values()].map((v) => v.productId))].map((id) => ctx.db.get(id)),
+  );
+  const productById = new Map(
+    products.filter((p) => p !== null).map((p) => [p._id, p] as const),
+  );
+  const nameById = new Map(
+    users.filter((u) => u !== null).map((u) => [u._id, u.name] as const),
+  );
+
+  return rows.map((row) => {
+    const variant = variantById.get(row.variantId);
+    return {
+      row,
+      label: variantLabel(
+        variant ? (productById.get(variant.productId) ?? null) : null,
+        variant ?? null,
+      ),
+      userName: nameById.get(row.userId) ?? "—",
+    };
+  });
+}

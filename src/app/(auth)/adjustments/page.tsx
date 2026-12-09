@@ -13,7 +13,7 @@ import { toast } from "sonner";
 
 import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
-import { type Language } from "@/config/labels";
+import { AdjustmentHistory } from "@/components/features/adjustments/adjustment-history";
 import { PageToolbar } from "@/components/features/shell/page-toolbar";
 import { Button } from "@/components/ui/button";
 import {
@@ -30,7 +30,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { usePersistentState } from "@/hooks/use-persistent-state";
 import { useShop } from "@/hooks/use-shop";
-import { cn, formatDateTime, getLang, imageUrl, t, toastError } from "@/lib/utils";
+import { cn, getLang, imageUrl, t, toastError } from "@/lib/utils";
 
 // T22 — Stock adjustments + stocktake (AGENTS.md). Quick manual in/out per
 // variant with a reason note (damaged, found, giveaway…) and a full
@@ -41,7 +41,6 @@ import { cn, formatDateTime, getLang, imageUrl, t, toastError } from "@/lib/util
 type StocktakeVariant = NonNullable<
   FunctionReturnType<typeof api.adjustments.stocktakeList>
 >[number];
-type RecentChange = NonNullable<FunctionReturnType<typeof api.adjustments.recentChanges>>[number];
 
 // Shared product thumbnail — same pattern as stock page and sale edit table.
 function ProductThumb({
@@ -92,7 +91,6 @@ export default function AdjustmentsPage() {
   }, []);
 
   const items = useQuery(api.adjustments.stocktakeList, user == null ? "skip" : {});
-  const recent = useQuery(api.adjustments.recentChanges, user == null ? "skip" : {});
 
   return (
     <div className="flex w-full flex-col">
@@ -121,9 +119,8 @@ export default function AdjustmentsPage() {
           <StocktakePanel items={items ?? []} loading={items === undefined} />
         )}
 
-        <RecentChanges
-          recent={recent ?? []}
-          loading={recent === undefined}
+        <AdjustmentHistory
+          enabled={user != null}
           timezone={shop?.timezone ?? "Asia/Phnom_Penh"}
           lang={lang}
         />
@@ -619,61 +616,5 @@ function StocktakePanel({
         </span>
       </div>
     </div>
-  );
-}
-
-// --- Recent adjustments (shared, both tabs) ---------------------------------
-
-function RecentChanges({
-  recent,
-  loading,
-  timezone,
-  lang,
-}: {
-  recent: RecentChange[];
-  loading: boolean;
-  timezone: string;
-  lang: Language;
-}) {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>{t().adjustments.recentTitle}</CardTitle>
-      </CardHeader>
-      <CardContent>
-        {loading ? (
-          <Skeleton className="h-24 w-full" />
-        ) : recent.length === 0 ? (
-          <p className="text-sm text-muted-foreground">{t().adjustments.recentEmpty}</p>
-        ) : (
-          <ul className="flex flex-col">
-            {recent.map(({ row, label, userName }) => (
-              <li
-                key={row._id}
-                className="flex items-center justify-between gap-2 border-b py-2 text-sm last:border-b-0"
-              >
-                <div className="flex min-w-0 flex-col">
-                  <span className="truncate font-medium">{label}</span>
-                  <span className="truncate text-muted-foreground">
-                    {t().stock.reasons[row.reason]}
-                    {row.note ? ` · ${row.note}` : ""} ·{" "}
-                    {formatDateTime(row.ts, timezone, lang)} · {t().stock.movedBy}{" "}
-                    {userName}
-                  </span>
-                </div>
-                <span
-                  className={cn(
-                    "shrink-0 font-medium",
-                    row.delta < 0 && "text-destructive",
-                  )}
-                >
-                  {row.delta > 0 ? `+${row.delta}` : String(row.delta)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </CardContent>
-    </Card>
   );
 }

@@ -117,6 +117,8 @@ export type DataTableProps<TData extends RowData> = {
   onSortingChange?: (sorting: SortingState) => void;
   // Server-side pagination (controlled). When omitted, no footer renders.
   totalCount?: number;
+  /** Cursor-based pagination when the total number of records is unknown. */
+  hasNextPage?: boolean;
   /** 0-based. */
   pageIndex?: number;
   pageSize?: number;
@@ -169,6 +171,7 @@ export function DataTable<TData extends RowData>({
   sorting,
   onSortingChange,
   totalCount,
+  hasNextPage,
   pageIndex = 0,
   pageSize = 20,
   onPageSizeChange,
@@ -521,7 +524,7 @@ export function DataTable<TData extends RowData>({
       )}
 
       {/* Server pagination footer: page size 20 / 50 / 100, prev / next */}
-      {totalCount !== undefined && (
+      {(totalCount !== undefined || hasNextPage !== undefined) && (
         <div className="sticky bottom-[calc(4rem+env(safe-area-inset-bottom))] z-30 flex flex-col items-center gap-2 border-t bg-background/95 px-3 py-3 backdrop-blur sm:flex-row sm:justify-between sm:px-4 sm:py-2 md:static md:bg-background md:backdrop-blur-none">
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <span>{t().common.rowsPerPage}</span>
@@ -547,18 +550,23 @@ export function DataTable<TData extends RowData>({
             <Button
               variant="outline"
               size="icon-sm"
+              aria-label={t().common.previousPage}
+              className="size-11 sm:size-8"
               disabled={pageIndex === 0 || loading}
               onClick={() => onPageChange?.("prev")}
             >
               <HugeiconsIcon icon={ArrowLeft01Icon} strokeWidth={2} className="size-4" />
             </Button>
             <span className="text-muted-foreground">
-              {t().common.page} {pageIndex + 1} {t().common.of} {pageCount}
+              {t().common.page} {pageIndex + 1}
+              {totalCount !== undefined && ` ${t().common.of} ${pageCount}`}
             </span>
             <Button
               variant="outline"
               size="icon-sm"
-              disabled={pageIndex + 1 >= pageCount || loading}
+              aria-label={t().common.nextPage}
+              className="size-11 sm:size-8"
+              disabled={loading || !(hasNextPage ?? (pageIndex + 1 < pageCount))}
               onClick={() => onPageChange?.("next")}
             >
               <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={2} className="size-4" />
