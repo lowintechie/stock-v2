@@ -8,9 +8,9 @@ services:
         NEXT_PUBLIC_CONVEX_URL: ${NEXT_PUBLIC_CONVEX_URL}
         NEXT_PUBLIC_CONVEX_SITE_URL: ${NEXT_PUBLIC_CONVEX_SITE_URL}
         APP_URL: ${APP_URL}
-        # Convex deploy key — used ONLY in the builder stage to push convex/
-        # functions. It is not carried into the final runtime image.
-        CONVEX_DEPLOY_KEY: ${CONVEX_DEPLOY_KEY}
+        DEPLOY_CONVEX: ${DEPLOY_CONVEX:-false}
+      secrets:
+        - CONVEX_DEPLOY_KEY
 
     # Dokploy / Traefik access
     expose:
@@ -50,6 +50,10 @@ services:
 
     networks:
       - dokploy-network
+
+secrets:
+  CONVEX_DEPLOY_KEY:
+    environment: CONVEX_DEPLOY_KEY
 
 networks:
   dokploy-network:

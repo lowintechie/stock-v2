@@ -1,7 +1,9 @@
+# syntax=docker/dockerfile:1
+
 # =========================
 # Stage 1: Dependencies
 # =========================
-FROM node:20-alpine AS deps
+FROM node:22-alpine AS deps
 
 RUN apk add --no-cache libc6-compat
 
@@ -15,7 +17,7 @@ RUN npm ci && npm cache clean --force
 # =========================
 # Stage 2: Build
 # =========================
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
@@ -26,7 +28,7 @@ COPY . .
 ARG NEXT_PUBLIC_CONVEX_URL
 ARG NEXT_PUBLIC_CONVEX_SITE_URL
 ARG APP_URL
-ARG CONVEX_DEPLOY_KEY
+ARG DEPLOY_CONVEX=false
 
 ENV NEXT_PUBLIC_CONVEX_URL=${NEXT_PUBLIC_CONVEX_URL}
 ENV NEXT_PUBLIC_CONVEX_SITE_URL=${NEXT_PUBLIC_CONVEX_SITE_URL}
@@ -34,13 +36,11 @@ ENV APP_URL=${APP_URL}
 
 ENV NEXT_TELEMETRY_DISABLED=1
 
-# When CONVEX_DEPLOY_KEY is provided, `build:convex` pushes the convex/
-# functions to the Convex backend and then runs `next build` with the correct
-# NEXT_PUBLIC_CONVEX_URL. Without a key, fall back to a plain frontend build.
-# This ARG lives only in the builder stage — it is never copied into the
-# final runtime image below.
-RUN if [ -n "${CONVEX_DEPLOY_KEY}" ]; then \
-      CONVEX_DEPLOY_KEY="${CONVEX_DEPLOY_KEY}" npm run build:convex; \
+# Mount the deploy key only for this step so it is not expanded in build logs.
+RUN --mount=type=secret,id=CONVEX_DEPLOY_KEY,env=CONVEX_DEPLOY_KEY \
+    if [ "${DEPLOY_CONVEX}" = "true" ]; then \
+      : "${CONVEX_DEPLOY_KEY:?DEPLOY_CONVEX=true requires the CONVEX_DEPLOY_KEY build secret}"; \
+      npm run build:convex; \
     else \
       npm run build; \
     fi
@@ -49,7 +49,7 @@ RUN if [ -n "${CONVEX_DEPLOY_KEY}" ]; then \
 # =========================
 # Stage 3: Production
 # =========================
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 
 WORKDIR /app
 
