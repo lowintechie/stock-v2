@@ -94,6 +94,21 @@ export async function weightedAvgCost(
   return await calculateWeightedAvgCost(ctx, variantId, variant, product);
 }
 
+async function readDeliveryCostPerPiece(
+  ctx: { db: QueryCtx["db"] },
+  purchaseId: Id<"purchases">,
+): Promise<number> {
+  const purchase = await ctx.db.get(purchaseId);
+  if (!purchase?.deliveryCost) return 0;
+
+  const purchaseItems = await ctx.db
+    .query("purchaseItems")
+    .withIndex("by_purchase", (q) => q.eq("purchaseId", purchaseId))
+    .collect();
+  const totalPieces = purchaseItems.reduce((total, item) => total + item.qty, 0);
+  return totalPieces > 0 ? Math.round(purchase.deliveryCost / totalPieces) : 0;
+}
+
 /**
  * Calculate weighted-average cost from the full ledger history.
  * This is the expensive operation that we cache in avgCost.
@@ -103,6 +118,7 @@ async function calculateWeightedAvgCost(
   variantId: Id<"productVariants">,
   variant: Doc<"productVariants">,
   product: Doc<"products">,
+  deliveryCostCache = new Map<Id<"purchases">, Promise<number>>(),
 ): Promise<number> {
   const rows = await ctx.db
     .query("stockLedger")
@@ -136,22 +152,12 @@ async function calculateWeightedAvgCost(
   ];
   const purchaseCosts = await Promise.all(
     purchaseIds.map(async (purchaseId) => {
-      const [purchase, purchaseItems] = await Promise.all([
-        ctx.db.get(purchaseId),
-        ctx.db
-          .query("purchaseItems")
-          .withIndex("by_purchase", (q) => q.eq("purchaseId", purchaseId))
-          .collect(),
-      ]);
-      const totalPieces = purchaseItems.reduce(
-        (total, item) => total + item.qty,
-        0,
-      );
-      const deliveryPerPiece =
-        purchase && totalPieces > 0
-          ? Math.round((purchase.deliveryCost ?? 0) / totalPieces)
-          : 0;
-      return [purchaseId, deliveryPerPiece] as const;
+      let cost = deliveryCostCache.get(purchaseId);
+      if (cost === undefined) {
+        cost = readDeliveryCostPerPiece(ctx, purchaseId);
+        deliveryCostCache.set(purchaseId, cost);
+      }
+      return [purchaseId, await cost] as const;
     }),
   );
   const deliveryPerPieceByPurchase = new Map(purchaseCosts);
@@ -195,6 +201,8 @@ export async function updateAvgCost(
   ctx: MutationCtx,
   variantIds: Id<"productVariants">[],
 ): Promise<void> {
+  // Variants on the same receipts share one delivery-cost lookup per receipt.
+  const deliveryCostCache = new Map<Id<"purchases">, Promise<number>>();
   for (const variantId of variantIds) {
     const variant = await ctx.db.get(variantId);
     if (!variant) continue;
@@ -205,6 +213,7 @@ export async function updateAvgCost(
       variantId,
       variant,
       product,
+      deliveryCostCache,
     );
     await ctx.db.patch(variantId, { avgCost });
   }
