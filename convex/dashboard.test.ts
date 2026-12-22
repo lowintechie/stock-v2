@@ -518,7 +518,7 @@ describe("dashboard.getOverview — profit", () => {
   });
 });
 
-describe("dashboard.getOverview — sales due", () => {
+describe("dashboard — sales due", () => {
   test("sums remaining across owing orders; fully paid and cancelled excluded", async () => {
     const t = convexTest(schema, modules);
     const ids = await seed(t);
@@ -538,9 +538,13 @@ describe("dashboard.getOverview — sales due", () => {
       status: "cancelled",
     });
 
-    const overview = await getOverview(t, "today");
-
-    expect(overview.kpis.salesDue).toBe(1500);
+    expect(await t.query(api.dashboard.getSalesDue, {})).toBe(1500);
+    expect((await getOverview(t, "today")).kpis.salesDue).toBe(1500);
+    const overview = await t.query(api.dashboard.getOverview, {
+      range: "today",
+      includeSalesDue: false,
+    });
+    expect(overview?.kpis).not.toHaveProperty("salesDue");
   });
 });
 

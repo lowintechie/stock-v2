@@ -5,9 +5,10 @@ import {
   Settings01Icon,
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { useQuery } from "convex/react";
+import { useQueries } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import Link from "next/link";
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { api } from "@convex/_generated/api";
 import {
@@ -23,7 +24,8 @@ import { StockValueCard } from "@/components/features/dashboard/stock-value-card
 import { TopCustomersCard } from "@/components/features/dashboard/top-customers-card";
 import { TopProductsCard } from "@/components/features/dashboard/top-products-card";
 import { PageToolbar } from "@/components/features/shell/page-toolbar";
-import { Button, buttonVariants } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { usePersistentState } from "@/hooks/use-persistent-state";
@@ -34,8 +36,8 @@ import { getLang, t } from "@/lib/utils";
 // Today / 7D / 30D / MTD / YTD range filter (persisted across reloads), and
 // the analytics: five KPI cards, Sales & Purchases by day/month, top
 // products (donut + progress bars), top customers, stock value, quick
-// actions, stock alerts and the 5 newest orders. Every number comes from
-// one getOverview query — derived server-side, nothing stored.
+// actions, stock alerts and the 5 newest orders. Sales due loads separately
+// because its all-time balance does not depend on the range filter.
 
 const RANGES: DashboardRange[] = ["today", "7d", "30d", "mtd", "ytd"];
 
@@ -47,10 +49,33 @@ export default function DashboardPage() {
   // A persisted value from an older version could be anything — fall back.
   const safeRange: DashboardRange = RANGES.includes(range) ? range : "today";
 
-  const overview = useQuery(
-    api.dashboard.getOverview,
-    user == null ? "skip" : { range: safeRange },
+  const results = useQueries(
+    user == null
+      ? {}
+      : {
+          overview: {
+            query: api.dashboard.getOverview,
+            args: { range: safeRange, includeSalesDue: false },
+          },
+          salesDue: { query: api.dashboard.getSalesDue, args: {} },
+        },
   );
+  const overview = results.overview as
+    | FunctionReturnType<typeof api.dashboard.getOverview>
+    | Error
+    | undefined;
+  const salesDue = results.salesDue as
+    | FunctionReturnType<typeof api.dashboard.getSalesDue>
+    | Error
+    | undefined;
+  const overviewError = overview instanceof Error ? overview : null;
+  const salesDueError = salesDue instanceof Error ? salesDue : null;
+  useEffect(() => {
+    if (overviewError) console.error(overviewError);
+  }, [overviewError]);
+  useEffect(() => {
+    if (salesDueError) console.error(salesDueError);
+  }, [salesDueError]);
 
   // Time-of-day greeting. useSyncExternalStore reads the hour on the client
   // with a null server snapshot, so the server and the first client render
@@ -74,19 +99,27 @@ export default function DashboardPage() {
 
   const currency = shop?.currency ?? "USD";
 
-  if (overview === undefined) {
+  if (overview === undefined || overview instanceof Error) {
     return (
       <div className="flex w-full flex-col">
         <PageToolbar icon={DashboardSquare01Icon} title={greeting}>
           <DashboardRangeChips value={safeRange} onChange={setRange} />
         </PageToolbar>
         <div className="flex flex-col gap-4 p-4">
-          <div className="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-5">
-            {Array.from({ length: 5 }, (_, i) => (
-              <Skeleton key={i} className="h-[104px] w-full" />
-            ))}
-          </div>
-          <Skeleton className="h-80 w-full" />
+          {overview instanceof Error ? (
+            <Card role="alert">
+              <CardContent>{t().errors.GENERIC}</CardContent>
+            </Card>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-5">
+                {Array.from({ length: 5 }, (_, i) => (
+                  <Skeleton key={i} className="h-[104px] w-full" />
+                ))}
+              </div>
+              <Skeleton className="h-80 w-full" />
+            </>
+          )}
         </div>
       </div>
     );
@@ -128,7 +161,12 @@ export default function DashboardPage() {
       </PageToolbar>
 
       <div className="flex flex-col gap-4 p-4">
-        <DashboardKpiGrid kpis={overview.kpis} currency={currency} lang={lang} />
+        <DashboardKpiGrid
+          kpis={overview.kpis}
+          salesDue={salesDue}
+          currency={currency}
+          lang={lang}
+        />
 
         <div className="grid gap-4 lg:grid-cols-3">
           <div className="lg:col-span-2">

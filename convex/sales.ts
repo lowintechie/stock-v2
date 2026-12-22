@@ -1550,14 +1550,16 @@ async function fullMatchedSales(
  * match per-order totals. Whole-table collects are fine at single-shop
  * scale; the 16k-doc read ceiling is the upper bound (a shop big enough to
  * bust it gets paginated lists instead of cards). */
-async function batchMoney(
+export async function batchMoney(
   ctx: { db: QueryCtx["db"] },
   sales: Doc<"sales">[],
 ): Promise<
   Map<Id<"sales">, { total: number; paid: number; remaining: number }>
 > {
-  const items = await ctx.db.query("saleItems").collect();
-  const payments = await ctx.db.query("payments").collect();
+  const [items, payments] = await Promise.all([
+    ctx.db.query("saleItems").withIndex("by_sale").collect(),
+    ctx.db.query("payments").withIndex("by_sale").collect(),
+  ]);
   const itemTotals = new Map<Id<"sales">, number>();
   for (const item of items) {
     itemTotals.set(

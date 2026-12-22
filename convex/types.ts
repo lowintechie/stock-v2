@@ -648,7 +648,7 @@ export const dashboardRange = v.union(
 export const dashboardKpis = v.object({
   sales: v.number(), // Σ payments in range (refunds net out)
   purchases: v.number(), // Σ qty × unitCost of purchases received in range
-  salesDue: v.number(), // Σ remaining across all owing (non-cancelled) orders
+  salesDue: v.optional(v.number()), // omitted when the client subscribes separately
   invoices: v.number(), // orders created in range
   profit: v.number(), // computePl profit over the range
 });
@@ -661,8 +661,7 @@ export const dashboardChartBucket = v.object({
   purchases: v.number(),
 });
 
-/** Everything the dashboard shows, in one query (T20). All lists are small,
- * bounded reads (top 5s, low-stock 20, 5 recent sales) — no pagination. */
+/** Dashboard overview (T20). Returned lists are capped for the dashboard cards. */
 export const dashboardOverview = v.object({
   range: dashboardRange,
   fromDay: v.string(), // KPI window start, YYYY-MM-DD in shop tz

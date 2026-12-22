@@ -23,23 +23,34 @@ import { lowStockItem } from "./types";
 export async function collectLowStock(
   ctx: { db: QueryCtx["db"] },
   shop: Doc<"shop">
-): Promise<{ threshold: number; items: Infer<typeof lowStockItem>[] }> {
+) {
   const threshold = shop.lowStockThreshold ?? 5;
   const [products, stockByVariant] = await Promise.all([
     ctx.db.query("products").withIndex("by_nameLower", (q) => q).take(1000),
     stockInfoByVariant(ctx),
   ]);
   const items: Infer<typeof lowStockItem>[] = [];
-  for (const product of products) {
-    if (!product.active) continue;
-    const variants = await ctx.db
-      .query("productVariants")
-      .withIndex("by_product", (q) => q.eq("productId", product._id))
-      .collect();
+  const stockValue = { totalValue: 0, totalUnits: 0 };
+  const activeProducts = products.filter((product) => product.active);
+  const variantsByProduct = await Promise.all(
+    activeProducts.map((product) =>
+      ctx.db
+        .query("productVariants")
+        .withIndex("by_product", (q) => q.eq("productId", product._id))
+        .collect(),
+    ),
+  );
+  for (const [index, product] of activeProducts.entries()) {
+    const variants = variantsByProduct[index];
     for (const variant of variants) {
       if (!variant.active) continue;
       // No ledger rows = never moved = 0 on hand.
       const qty = stockByVariant.get(variant._id)?.qty ?? 0;
+      if (qty > 0) {
+        const cost = variant.avgCost ?? variant.cost ?? product.defaultCost;
+        stockValue.totalUnits += qty;
+        stockValue.totalValue += qty * cost;
+      }
       if (qty <= threshold) {
         items.push({
           productId: product._id,
@@ -52,7 +63,7 @@ export async function collectLowStock(
     }
   }
   items.sort((a, b) => a.qty - b.qty);
-  return { threshold, items };
+  return { threshold, items, stockValue };
 }
 
 // Full reorder list: every low-stock variant with its label and computed
@@ -69,7 +80,8 @@ export const lowStock = query({
     await requireUser(ctx);
     const shop = await ctx.db.query("shop").first();
     if (!shop) return { threshold: 0, items: [] };
-    return collectLowStock(ctx, shop);
+    const { threshold, items } = await collectLowStock(ctx, shop);
+    return { threshold, items };
   },
 });
 

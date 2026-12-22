@@ -214,7 +214,7 @@ describe("purchases.create", () => {
     expect(await deriveStockFromLedger(t, ids.variantL)).toBe(3);
   });
 
-  test("receives many variants with shared purchase history within a bounded read budget", async () => {
+  test.each(["new purchase", "existing draft"])("receives a %s with shared purchase history within a bounded read budget", async (mode) => {
     const t = convexTest(schema, modules);
     const ids = await seed(t);
     const variantIds = await t.run(async (ctx) => {
@@ -231,26 +231,54 @@ describe("purchases.create", () => {
     const lines = variantIds.map((variantId) => ({ variantId, qty: 1, unitCost: 600 }));
     const receivedAt = purchaseDay() + 1000;
     await createPurchase(t, ids, { receivedAt, deliveryCost: 120, lines });
+    const newLines = lines.map((line) => ({ ...line, unitCost: 400 }));
 
-    await t.run(async (ctx) => {
-      const purchase = await ctx.runMutation(
-        api.purchases.create,
-        {
-          idempotencyKey: requestKey("purchase-create"),
-          supplierId: ids.supplierId,
-          purchasedAt: receivedAt,
-          receivedAt: receivedAt + 1000,
-          deliveryCost: 120,
-          lines: lines.map((line) => ({ ...line, unitCost: 400 })),
-        },
-        { transactionLimits: { documentsRead: 150 } },
+    if (mode === "existing draft") {
+      const { purchase: draft } = await createPurchase(t, ids, {
+        deliveryCost: 120,
+        lines: newLines,
+      });
+      const { items } = await purchaseState(t, draft._id);
+      const purchase = await t.run((ctx) =>
+        ctx.runMutation(
+          api.purchases.update,
+          {
+            purchaseId: draft._id,
+            supplierId: ids.supplierId,
+            receivedAt: receivedAt + 1000,
+            lines: items.map(({ _id, variantId, qty, unitCost }) => ({
+              purchaseItemId: _id,
+              variantId,
+              qty,
+              unitCost,
+            })),
+          },
+          { transactionLimits: { documentsRead: 230 } },
+        ),
       );
       expect(purchase.status).toBe("received");
-      const variants = await Promise.all(variantIds.map((id) => ctx.db.get(id)));
-      expect(variants.map((variant) => variant?.avgCost)).toEqual(
-        variantIds.map(() => 510),
+    } else {
+      const purchase = await t.run((ctx) =>
+        ctx.runMutation(
+          api.purchases.create,
+          {
+            idempotencyKey: requestKey("purchase-create"),
+            supplierId: ids.supplierId,
+            purchasedAt: receivedAt,
+            receivedAt: receivedAt + 1000,
+            deliveryCost: 120,
+            lines: newLines,
+          },
+          { transactionLimits: { documentsRead: 150 } },
+        ),
       );
-    });
+      expect(purchase.status).toBe("received");
+    }
+
+    const variants = await t.run((ctx) =>
+      Promise.all(variantIds.map((id) => ctx.db.get(id))),
+    );
+    expect(variants.map((variant) => variant?.avgCost)).toEqual(variantIds.map(() => 510));
   });
 
   test("duplicate variants reject without creating any purchase state", async () => {

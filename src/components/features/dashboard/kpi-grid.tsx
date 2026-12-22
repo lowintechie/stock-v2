@@ -22,17 +22,18 @@ import { cn, formatMoney, t } from "@/lib/utils";
 export type DashboardKpis = {
   sales: number;
   purchases: number;
-  salesDue: number;
   invoices: number;
   profit: number;
 };
 
 export function DashboardKpiGrid({
   kpis,
+  salesDue,
   currency,
   lang,
 }: {
   kpis: DashboardKpis;
+  salesDue: number | Error | undefined;
   currency: string;
   lang: Language;
 }) {
@@ -63,7 +64,12 @@ export function DashboardKpiGrid({
     {
       key: "salesDue",
       label: dash.kpiSalesDue,
-      value: formatMoney(kpis.salesDue, currency, lang),
+      value:
+        typeof salesDue === "number"
+          ? formatMoney(salesDue, currency, lang)
+          : salesDue instanceof Error
+            ? dash.kpiUnavailable
+            : t().common.loading,
       icon: Wallet01Icon,
       tile: "bg-warning/15 text-warning",
       href: "/sales?filter=unpaid",

@@ -2,26 +2,20 @@ import type { Infer } from "convex/values";
 import { v } from "convex/values";
 
 import type { Doc, Id } from "./_generated/dataModel";
-import { query } from "./_generated/server";
+import { query, type QueryCtx } from "./_generated/server";
 import { dayString, requireUser } from "./helpers";
 import { collectLowStock } from "./lowStock";
 import { computePl } from "./reports";
 import {
-  computePaid,
-  computeTotal,
+  batchMoney,
   dayRange,
   toListRow,
   variantLabel,
-  weightedAvgCost,
 } from "./sales";
-import { variantQty } from "./stock";
 import { dashboardOverview, dashboardRange } from "./types";
 
-// T20 — the analytics dashboard. One query for the whole page: five KPI
-// cards over the selected range (today / 7d / 30d / mtd / ytd), the sales &
-// purchases chart, top products / customers, stock value, low stock and the
-// newest orders. Every number is derived server-side from the DB (the client
-// sends only the range enum) — all reads indexed, money is integer cents.
+// T20 — the analytics dashboard. The range-independent, all-time balance has
+// its own subscription so a slow balance calculation can't block the overview.
 
 type Range = Infer<typeof dashboardRange>;
 
@@ -77,8 +71,35 @@ function monthKeys(from: string, today: string): string[] {
   return keys;
 }
 
+async function computeSalesDue(ctx: QueryCtx): Promise<number> {
+  const batches = await Promise.all(
+    OWED_STATUSES.map((status) =>
+      ctx.db
+        .query("sales")
+        .withIndex("by_status_createdAt", (q) => q.eq("status", status))
+        .collect(),
+    ),
+  );
+  const sales = batches.flat();
+  if (sales.length === 0) return 0;
+
+  const money = await batchMoney(ctx, sales);
+  let due = 0;
+  for (const row of money.values()) due += row.remaining;
+  return due;
+}
+
+export const getSalesDue = query({
+  args: {},
+  returns: v.number(),
+  handler: async (ctx) => {
+    await requireUser(ctx);
+    return computeSalesDue(ctx);
+  },
+});
+
 export const getOverview = query({
-  args: { range: dashboardRange },
+  args: { range: dashboardRange, includeSalesDue: v.optional(v.boolean()) },
   // null = the shop isn't set up yet (fresh signup, owner hasn't finished
   // Settings) — a setup prompt on the client instead of a NO_SHOP crash.
   returns: v.union(dashboardOverview, v.null()),
@@ -270,56 +291,10 @@ export const getOverview = query({
       name: customerDocs[i]?.name ?? "—",
     }));
 
-    // Stock value: active products → active variants → ledger sum × cached
-    // average cost (avgCost field on variant, updated by purchases). Falls
-    // back to the reference cost when avgCost is unset.
-    const products = await ctx.db
-      .query("products")
-      .withIndex("by_nameLower", (q) => q)
-      .take(1000);
-    let totalValue = 0;
-    let totalUnits = 0;
-    for (const product of products) {
-      if (!product.active) continue;
-      const variants = await ctx.db
-        .query("productVariants")
-        .withIndex("by_product", (q) => q.eq("productId", product._id))
-        .collect();
-      for (const variant of variants) {
-        if (!variant.active) continue;
-        const qty = Math.max(0, await variantQty(ctx, variant._id));
-        if (qty <= 0) continue;
-        totalUnits += qty;
-        const cost = variant.avgCost ?? variant.cost ?? product.defaultCost;
-        totalValue += qty * cost;
-      }
-    }
-
-    // Still owed: scan all orders per owing status, paid computed per
-    // order, remaining summed in memory. Uses by_status_createdAt index
-    // so only non-draft/non-cancelled orders are scanned.
-    const batches = await Promise.all(
-      OWED_STATUSES.map((status) =>
-        ctx.db
-          .query("sales")
-          .withIndex("by_status_createdAt", (q) => q.eq("status", status))
-          .collect(),
-      ),
-    );
-    const merged = batches.flat();
-    let salesDue = 0;
-    for (const sale of merged) {
-      const [total, paid] = await Promise.all([
-        computeTotal(ctx, sale),
-        computePaid(ctx, sale._id),
-      ]);
-      const remaining = total - paid;
-      if (remaining > 0) salesDue += remaining;
-    }
-
-    // Low stock: the shared T23 walk — computed ledger sums against the
-    // shop's threshold, worst offenders first.
-    const { items: lowStockItems } = await collectLowStock(ctx, shop);
+    const { items: lowStockItems, stockValue } = await collectLowStock(ctx, shop);
+    // Keep returning the balance for older clients that don't pass the flag.
+    const salesDue =
+      args.includeSalesDue === false ? undefined : await computeSalesDue(ctx);
 
     // Explicit literal union: the ternary alone infers `string` here because
     // the handler's return type is inferred before the `returns:` validator
@@ -333,7 +308,7 @@ export const getOverview = query({
       kpis: {
         sales: kpiSales,
         purchases: kpiPurchases,
-        salesDue,
+        ...(salesDue === undefined ? {} : { salesDue }),
         invoices,
         profit: pl.profit,
       },
@@ -347,7 +322,7 @@ export const getOverview = query({
       topProducts,
       otherQty: totalQty - topFive.reduce((sum, r) => sum + r.qty, 0),
       topCustomers,
-      stockValue: { totalValue, totalUnits },
+      stockValue,
       lowStock: lowStockItems.slice(0, 20),
       recentSales,
     };
