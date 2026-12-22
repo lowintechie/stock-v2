@@ -5,10 +5,10 @@ import {
   Settings01Icon,
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { useQueries } from "convex/react";
+import { useQueries, type RequestForQueries } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import Link from "next/link";
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 
 import { api } from "@convex/_generated/api";
 import {
@@ -49,17 +49,19 @@ export default function DashboardPage() {
   // A persisted value from an older version could be anything — fall back.
   const safeRange: DashboardRange = RANGES.includes(range) ? range : "today";
 
-  const results = useQueries(
-    user == null
-      ? {}
-      : {
-          overview: {
-            query: api.dashboard.getOverview,
-            args: { range: safeRange, includeSalesDue: false },
-          },
-          salesDue: { query: api.dashboard.getSalesDue, args: {} },
-        },
-  );
+  const canLoadDashboard = user != null;
+  // Convex treats a new request object as a subscription change during render.
+  const queries = useMemo((): RequestForQueries => {
+    if (!canLoadDashboard) return {};
+    return {
+      overview: {
+        query: api.dashboard.getOverview,
+        args: { range: safeRange, includeSalesDue: false },
+      },
+      salesDue: { query: api.dashboard.getSalesDue, args: {} },
+    };
+  }, [canLoadDashboard, safeRange]);
+  const results = useQueries(queries);
   const overview = results.overview as
     | FunctionReturnType<typeof api.dashboard.getOverview>
     | Error
