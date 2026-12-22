@@ -40,7 +40,7 @@ APP_URL=https://your-domain.com
    - Click "Deploy" to start the deployment
    - Dokploy will automatically build and deploy your application
 
-To deploy the Convex backend during the Compose build, set `DEPLOY_CONVEX=true` and put `CONVEX_DEPLOY_KEY` in Dokploy's Environment settings. Compose passes the key as a BuildKit secret. Leave `DEPLOY_CONVEX` unset for a frontend-only build. To rerun the Convex step on an otherwise unchanged build, use a no-cache rebuild; Docker does not invalidate the build cache when a secret changes.
+Compose deploys the Convex backend during the build by default. Put `CONVEX_DEPLOY_KEY` in Dokploy's Environment settings; Compose passes it as a BuildKit secret. Set `DEPLOY_CONVEX=false` only for a frontend-only build. To rerun the Convex step on an otherwise unchanged build, use a no-cache rebuild; Docker does not invalidate the build cache when a secret changes.
 
 #### Option B: Using Dockerfile
 
@@ -107,7 +107,7 @@ Since Convex is a separate backend service, you need to:
 | `NEXT_PUBLIC_CONVEX_URL` | Your Convex deployment URL | Yes |
 | `NEXT_PUBLIC_CONVEX_SITE_URL` | Your Convex site URL | Yes |
 | `APP_URL` | Your application URL | Yes |
-| `DEPLOY_CONVEX` | Set to `true` to deploy Convex during the Compose build | No |
+| `DEPLOY_CONVEX` | Defaults to `true`; set to `false` for a frontend-only build | No |
 | `CONVEX_DEPLOY_KEY` | Build secret for publishing the Convex backend | Only when `DEPLOY_CONVEX=true` |
 
 ## Troubleshooting
