@@ -31,6 +31,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { usePersistentState } from "@/hooks/use-persistent-state";
+import { useProfitReport, type ProfitPeriod } from "@/hooks/use-profit-report";
 import { useShop } from "@/hooks/use-shop";
 import {
   centsToDecimal,
@@ -49,6 +50,14 @@ import {
 
 export type ReportType = "pl" | "channels" | "stock";
 type PeriodType = "day" | "month" | "year";
+
+function getReportPeriods(type: PeriodType, value: string): ProfitPeriod[] {
+  if (type !== "year") return [{ type, value }];
+  return Array.from({ length: 12 }, (_, index) => ({
+    type: "month",
+    value: `${value}-${String(index + 1).padStart(2, "0")}`,
+  }));
+}
 
 const REASON_OPTIONS = [
   "purchase",
@@ -105,11 +114,14 @@ export function ReportView({ reportType }: { reportType: ReportType }) {
   const periodValue =
     periodType === "day" ? dayValue : periodType === "month" ? monthValue : yearValue;
 
-  const report = useQuery(
-    api.reports.getPlReport,
-    user == null || reportType !== "pl"
-      ? "skip"
-      : { period: { type: periodType, value: periodValue } },
+  // Each month gets its own query budget while keeping the yearly report live.
+  const reportPeriods = useMemo(
+    () => getReportPeriods(periodType, periodValue),
+    [periodType, periodValue],
+  );
+  const { report, failed: reportFailed } = useProfitReport(
+    reportPeriods,
+    user != null && reportType === "pl",
   );
   const channelReport = useQuery(
     api.reports.getChannelReport,
@@ -134,6 +146,7 @@ export function ReportView({ reportType }: { reportType: ReportType }) {
 
   const currency = shop?.currency ?? "USD";
   const timezone = shop?.timezone ?? "Asia/Phnom_Penh";
+  const profit = report?.profit ?? 0;
   const years = useMemo(() => {
     const current = new Date().getFullYear();
     return Array.from({ length: 11 }, (_, i) => current - 5 + i);
@@ -144,9 +157,10 @@ export function ReportView({ reportType }: { reportType: ReportType }) {
         { label: t().reports.moneyIn, value: report.moneyIn },
         { label: t().reports.refunds, value: -report.refunds, muted: true },
         { label: t().reports.itemsCost, value: -report.cogs, muted: true },
+        { label: t().reports.expenses, value: -report.expenses, muted: true },
         { label: t().reports.deliveryIncome, value: report.deliveryIncome },
         { label: t().reports.deliveryCost, value: -report.deliveryCost, muted: true },
-        { label: t().reports.expenses, value: -report.expenses, muted: true },
+        { label: t().reports.deliveryProfit, value: report.deliveryIncome - report.deliveryCost },
       ]
     : [];
   const pageTitle =
@@ -228,19 +242,40 @@ export function ReportView({ reportType }: { reportType: ReportType }) {
   async function exportReportCsv() {
     try {
       setExporting(true);
-      const result = await convex.query(api.reports.getReportCsv, {
-        period: { type: periodType, value: periodValue },
-      });
+      const exports = await Promise.all(
+        reportPeriods.map((period) => convex.query(api.reports.getReportCsv, { period })),
+      );
+      const rows = exports.flatMap((result) => result.rows);
       const r = t().reports;
+      const hasDeliveryBreakdown = rows.every(
+        (row) =>
+          Number.isFinite(row.deliveryIncome) &&
+          Number.isFinite(row.deliveryCost) &&
+          Number.isFinite(row.deliveryProfit),
+      );
       downloadCsv(`report-${periodType}-${periodValue}.csv`, [
-        [r.csvDay, r.moneyIn, r.refunds, r.itemsCost, r.expenses, r.profit],
-        ...result.rows.map((row) => [
+        [
+          r.csvDay, r.moneyIn, r.refunds, r.itemsCost, r.expenses, r.profit,
+          ...(hasDeliveryBreakdown ? [r.deliveryIncome, r.deliveryCost, r.deliveryProfit] : []),
+        ],
+        ...rows.map((row) => [
           row.day,
           centsToDecimal(row.moneyIn),
           centsToDecimal(row.refunds),
           centsToDecimal(row.cogs),
           centsToDecimal(row.expenses),
-          centsToDecimal(row.profit),
+          centsToDecimal(
+            hasDeliveryBreakdown
+              ? row.moneyIn - row.cogs - row.deliveryCost - row.expenses
+              : row.profit,
+          ),
+          ...(hasDeliveryBreakdown
+            ? [
+                centsToDecimal(row.deliveryIncome),
+                centsToDecimal(row.deliveryCost),
+                centsToDecimal(row.deliveryProfit),
+              ]
+            : []),
         ]),
       ]);
       toast.success(t().reports.exportDone);
@@ -390,7 +425,11 @@ export function ReportView({ reportType }: { reportType: ReportType }) {
 
         {/* --- P/L panel --- */}
         {reportType === "pl" &&
-          (report === undefined ? (
+          (reportFailed ? (
+            <Card role="alert">
+              <CardContent>{t().reports.plLoadFailed}</CardContent>
+            </Card>
+          ) : report === undefined ? (
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {Array.from({ length: 6 }, (_, i) => (
                 <Skeleton key={i} className="h-28 w-full" />
@@ -401,19 +440,20 @@ export function ReportView({ reportType }: { reportType: ReportType }) {
               <Card>
                 <CardHeader>
                   <CardTitle className="text-base font-medium">
-                    {report.profit >= 0 ? t().reports.profit : t().reports.loss}
+                    {profit >= 0 ? t().reports.profit : t().reports.loss}
                   </CardTitle>
                 </CardHeader>
                 <CardContent>
                   <p
                     className={
-                      report.profit >= 0
+                      profit >= 0
                         ? "font-heading text-3xl font-semibold"
                         : "font-heading text-3xl font-semibold text-destructive"
                     }
                   >
-                    {formatMoney(Math.abs(report.profit), currency, lang)}
+                    {formatMoney(Math.abs(profit), currency, lang)}
                   </p>
+                  <p className="mt-2 text-sm text-muted-foreground">{t().reports.profitHint}</p>
                 </CardContent>
               </Card>
 

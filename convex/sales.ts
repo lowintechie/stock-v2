@@ -70,6 +70,9 @@ export async function assertStockCovers(
   }
 }
 
+// Older caches may have missed cost-only purchase edits.
+const AVG_COST_VERSION = 1;
+
 /**
  * Moving weighted-average cost at sale time (rule #3), derived without a
  * stored counter. Replay shelf quantity in ledger order; stock movements keep
@@ -86,8 +89,7 @@ export async function weightedAvgCost(
   variant: Doc<"productVariants">,
   product: Doc<"products">,
 ): Promise<number> {
-  // Use cached value if available
-  if (variant.avgCost !== undefined) {
+  if (variant.avgCostVersion === AVG_COST_VERSION && variant.avgCost !== undefined) {
     return variant.avgCost;
   }
   // Otherwise calculate from ledger (fallback for old data or when cache not yet set)
@@ -215,7 +217,7 @@ export async function updateAvgCost(
       product,
       deliveryCostCache,
     );
-    await ctx.db.patch(variantId, { avgCost });
+    await ctx.db.patch(variantId, { avgCost, avgCostVersion: AVG_COST_VERSION });
   }
 }
 

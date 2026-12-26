@@ -149,6 +149,7 @@ export const productVariantDoc = v.object({
   price: v.optional(v.number()),
   cost: v.optional(v.number()),
   avgCost: v.optional(v.number()),
+  avgCostVersion: v.optional(v.number()),
   sku: v.optional(v.string()),
   active: v.boolean(),
 });
@@ -416,6 +417,7 @@ export const expenseDoc = v.object({
   categoryLower: v.string(),
   spentAt: v.number(),
   spentDay: v.string(),
+  coversOrderDelivery: v.optional(v.boolean()),
   note: v.optional(v.string()),
   userId: v.id("users"),
 });
@@ -432,6 +434,7 @@ export const plReport = v.object({
   cogs: v.number(),
   deliveryIncome: v.number(),
   deliveryCost: v.number(),
+  deliveryProfit: v.number(),
   expenses: v.number(),
   profit: v.number(),
   paymentsCount: v.number(),
@@ -733,6 +736,9 @@ export const reportCsvRow = v.object({
   cogs: v.number(),
   expenses: v.number(),
   profit: v.number(),
+  deliveryIncome: v.number(),
+  deliveryCost: v.number(),
+  deliveryProfit: v.number(),
 });
 
 // --- T21 reports ---

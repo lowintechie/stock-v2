@@ -8,7 +8,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { useQueries, type RequestForQueries } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import Link from "next/link";
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 import { api } from "@convex/_generated/api";
 import {
@@ -29,6 +29,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { usePersistentState } from "@/hooks/use-persistent-state";
+import { nextProfitDay, profitPeriodsForRange, useProfitReport } from "@/hooks/use-profit-report";
 import { useShop } from "@/hooks/use-shop";
 import { getLang, t } from "@/lib/utils";
 
@@ -72,6 +73,21 @@ export default function DashboardPage() {
     | undefined;
   const overviewError = overview instanceof Error ? overview : null;
   const salesDueError = salesDue instanceof Error ? salesDue : null;
+  const [openedAt] = useState(() => new Date());
+  const timezone = shop?.timezone;
+  const overviewFrom = overview instanceof Error ? undefined : overview?.fromDay;
+  const overviewTo = overview instanceof Error ? undefined : overview?.toDay;
+  const profitPeriods = useMemo(() => {
+    if (overviewFrom && overviewTo) return profitPeriodsForRange(overviewFrom, overviewTo);
+    // The overview can exceed its read budget on YTD; keep the profit card usable.
+    if (!overviewError || !timezone || safeRange !== "ytd") return [];
+    const today = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+    }).format(openedAt);
+    return profitPeriodsForRange(`${today.slice(0, 4)}-01-01`, nextProfitDay(today));
+  }, [overviewFrom, overviewTo, overviewError, timezone, safeRange, openedAt]);
+  const { report: profitReport, failed: profitFailed } = useProfitReport(profitPeriods, canLoadDashboard);
+  const profit = profitFailed ? "unavailable" : profitReport?.profit;
   useEffect(() => {
     if (overviewError) console.error(overviewError);
   }, [overviewError]);
@@ -109,9 +125,14 @@ export default function DashboardPage() {
         </PageToolbar>
         <div className="flex flex-col gap-4 p-4">
           {overview instanceof Error ? (
-            <Card role="alert">
-              <CardContent>{t().errors.GENERIC}</CardContent>
-            </Card>
+            <>
+              {profitPeriods.length > 0 && (
+                <DashboardKpiGrid profit={profit} currency={currency} lang={lang} />
+              )}
+              <Card role="alert">
+                <CardContent>{t().errors.GENERIC}</CardContent>
+              </Card>
+            </>
           ) : (
             <>
               <div className="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-5">
@@ -166,6 +187,7 @@ export default function DashboardPage() {
         <DashboardKpiGrid
           kpis={overview.kpis}
           salesDue={salesDue}
+          profit={profit}
           currency={currency}
           lang={lang}
         />

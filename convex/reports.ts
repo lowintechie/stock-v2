@@ -41,8 +41,9 @@ import {
 // row. This preserves proportional cash-basis recognition while guaranteeing
 // that a fully paid order recognizes its exact cost across payment days and a
 // refund reverses the corresponding allocation. Delivery income / delivery
-// cost use the same allocation policy for the fee and company cost — shown as
-// their own lines (rule #7), while the actual payout lands in expenses.
+// cost use the same allocation policy for the fee and company cost. Subtract
+// the order's company cost directly; payouts marked as already counted on
+// orders remain in Expenses but are excluded from P/L to avoid duplication.
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTH_RE = /^\d{4}-\d{2}$/;
@@ -220,7 +221,8 @@ async function loadPaymentVariantAllocations(
         const revenueTarget = Math.round(
           (cumulativePaid / orderTotal) * merchandiseTotal
         );
-        const costTarget = Math.round((cumulativePaid / orderTotal) * costTotal);
+        const paidShare = Math.min(1, Math.max(0, cumulativePaid / orderTotal));
+        const costTarget = Math.round(paidShare * costTotal);
         const currentRevenue = allocateProportionally(revenueTarget, revenueWeights);
         const currentCost = allocateProportionally(costTarget, costWeights);
         const byVariant = new Map<Id<"productVariants">, VariantPaymentAllocation>();
@@ -249,6 +251,15 @@ type PaymentAllocation = {
   deliveryFee: number;
   deliveryCost: number;
 };
+
+function profitAfterCosts(
+  moneyIn: number,
+  itemCost: number,
+  deliveryCost: number,
+  expenses: number,
+): number {
+  return moneyIn - itemCost - deliveryCost - expenses;
+}
 
 /**
  * Allocate matched payment rows against each sale's complete payment history.
@@ -283,10 +294,13 @@ async function loadPaymentAllocations(
       let previous: PaymentAllocation = { itemCost: 0, deliveryFee: 0, deliveryCost: 0 };
       for (const payment of salePayments) {
         cumulativeAmount += payment.amount;
+        // An edit or return can leave an overpayment. That excess cash is
+        // still money in, but doesn't change what the items or shipping cost.
+        const paidShare = Math.min(1, Math.max(0, cumulativeAmount / costs.total));
         const next = {
-          itemCost: Math.round((cumulativeAmount / costs.total) * costs.itemCost),
-          deliveryFee: Math.round((cumulativeAmount / costs.total) * costs.deliveryFee),
-          deliveryCost: Math.round((cumulativeAmount / costs.total) * costs.deliveryCost),
+          itemCost: Math.round(paidShare * costs.itemCost),
+          deliveryFee: Math.round(paidShare * costs.deliveryFee),
+          deliveryCost: Math.round(paidShare * costs.deliveryCost),
         };
         allocationByPayment.set(payment._id, {
           itemCost: next.itemCost - previous.itemCost,
@@ -303,7 +317,8 @@ async function loadPaymentAllocations(
 
 /**
  * Shared cash-basis P/L over a day-string range [from, to): the period's
- * payments (refunds net out) minus pro-rata COGS minus expenses. Used by
+ * payments (refunds net out) minus pro-rata item and delivery costs minus
+ * other expenses. Used by
  * getPlReport (day/month/year) and by the dashboard's range KPIs (7d/30d/
  * mtd/ytd) — one implementation, so the dashboard and the reports page can
  * never disagree. Callers authenticate before calling.
@@ -318,6 +333,7 @@ export async function computePl(
   cogs: number;
   deliveryIncome: number;
   deliveryCost: number;
+  deliveryProfit: number;
   expenses: number;
   profit: number;
   paymentsCount: number;
@@ -352,6 +368,7 @@ export async function computePl(
   const byCategory = new Map<string, number>();
   let expenses = 0;
   for (const row of expenseRows) {
+    if (row.coversOrderDelivery) continue;
     expenses += row.amount;
     byCategory.set(row.category, (byCategory.get(row.category) ?? 0) + row.amount);
   }
@@ -362,8 +379,9 @@ export async function computePl(
     cogs,
     deliveryIncome,
     deliveryCost,
+    deliveryProfit: deliveryIncome - deliveryCost,
     expenses,
-    profit: moneyIn - cogs - expenses,
+    profit: profitAfterCosts(moneyIn, cogs, deliveryCost, expenses),
     paymentsCount: payments.length,
     expensesByCategory: [...byCategory.entries()]
       .map(([category, amount]) => ({ category, amount }))
@@ -438,10 +456,11 @@ export const getReportCsv = query({
     }
     const expensesByDay = new Map<string, number>();
     for (const e of expenses) {
+      if (e.coversOrderDelivery) continue;
       expensesByDay.set(e.spentDay, (expensesByDay.get(e.spentDay) ?? 0) + e.amount);
     }
 
-    const rows: { day: string; moneyIn: number; refunds: number; cogs: number; expenses: number; profit: number }[] = [];
+    const rows = [];
     const start = new Date(`${from}T00:00:00Z`);
     const end = new Date(`${to}T00:00:00Z`);
     for (let t = start.getTime(); t < end.getTime(); t += 86_400_000) {
@@ -449,10 +468,16 @@ export const getReportCsv = query({
       let moneyIn = 0;
       let refunds = 0;
       let cogs = 0;
+      let deliveryIncome = 0;
+      let deliveryCost = 0;
       for (const payment of paymentsByDay.get(day) ?? []) {
         moneyIn += payment.amount;
         if (payment.amount < 0) refunds += -payment.amount;
-        cogs += allocationByPayment.get(payment._id)?.itemCost ?? 0;
+        const allocation = allocationByPayment.get(payment._id);
+        if (!allocation) continue;
+        cogs += allocation.itemCost;
+        deliveryIncome += allocation.deliveryFee;
+        deliveryCost += allocation.deliveryCost;
       }
       const dayExpenses = expensesByDay.get(day) ?? 0;
       rows.push({
@@ -461,7 +486,10 @@ export const getReportCsv = query({
         refunds,
         cogs,
         expenses: dayExpenses,
-        profit: moneyIn - cogs - dayExpenses,
+        profit: profitAfterCosts(moneyIn, cogs, deliveryCost, dayExpenses),
+        deliveryIncome,
+        deliveryCost,
+        deliveryProfit: deliveryIncome - deliveryCost,
       });
     }
     return {
@@ -476,7 +504,7 @@ export const getReportCsv = query({
 // Orders are the period's created sales; revenue and profit are the period's
 // payments (cash basis) attributed to the channel of their order. Profit =
 // money in − the recognized item cost − the recognized delivery-company
-// cost (the payout itself lands in expenses, never double-counted).
+// cost.
 export const getChannelReport = query({
   args: {
     period: v.object({

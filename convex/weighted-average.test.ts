@@ -213,8 +213,35 @@ describe("moving weighted-average sale cost", () => {
       ],
     });
 
-    expect(snapshot(await sell(t, ids, 1))).toBe(600);
+    const newSale = await sell(t, ids, 1);
+    expect(snapshot(newSale)).toBe(600);
     expect((await t.query(api.sales.getDetail, { saleId: oldSale.sale._id }))?.items[0].item.unitCostSnapshot).toBe(400);
+
+    const receivedAt = Date.now();
+    const firstPayment = await t.mutation(api.payments.receive, {
+      idempotencyKey: requestKey("payment"),
+      saleId: oldSale.sale._id,
+      amount: oldSale.total,
+      method: "cash",
+      receivedAt,
+    });
+    await t.mutation(api.payments.receive, {
+      idempotencyKey: requestKey("payment"),
+      saleId: newSale.sale._id,
+      amount: newSale.total,
+      method: "cash",
+      receivedAt,
+    });
+    const report = await t.query(api.reports.getPlReport, {
+      period: { type: "day", value: firstPayment.receivedDay },
+    });
+    expect(report).toMatchObject({ moneyIn: 4000, cogs: 1000, profit: 3000 });
+
+    await t.run((ctx) => ctx.db.patch(ids.variantId, {
+      avgCost: 400,
+      avgCostVersion: undefined,
+    }));
+    expect(snapshot(await sell(t, ids, 1))).toBe(600);
   });
 
   test("delivery cost edits change future snapshots but never old sales", async () => {

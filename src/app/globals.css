@@ -146,6 +146,21 @@
   }
 }
 
+[data-sonner-toaster] [data-sonner-toast].pos-customer-notice {
+  pointer-events: none;
+  width: fit-content;
+  max-width: var(--width);
+}
+
+/* Sonner stretches its stack across the phone viewport from the left inset. */
+@media (max-width: 600px) {
+  [data-sonner-toaster] [data-sonner-toast].pos-customer-notice {
+    left: auto;
+    right: calc(var(--mobile-offset-left) + var(--mobile-offset-right));
+    max-width: calc(100% - var(--mobile-offset-left) - var(--mobile-offset-right));
+  }
+}
+
 /* Invoice printing (T10 step ⑦ / T25). The receipt is rendered into a portal
    mounted DIRECTLY on <body> (#invoice-print-root, see invoice-dialog.tsx),
    so it has no transformed/scroll-clipping ancestors. A body class chosen at

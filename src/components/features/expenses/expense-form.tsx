@@ -5,7 +5,7 @@ import { Cancel01Icon, PlusSignIcon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useMutation, useQuery } from "convex/react";
 import { useState } from "react";
-import { FormProvider, useForm } from "react-hook-form";
+import { Controller, FormProvider, useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
 
@@ -16,6 +16,7 @@ import { FormDate } from "@/components/features/forms/form-date";
 import { FormMoney, moneyInputSchema } from "@/components/features/forms/form-money";
 import { FormTextarea } from "@/components/features/forms/form-textarea";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Card,
   CardContent,
@@ -49,6 +50,7 @@ const expenseSchema = z.object({
     .nullable()
     .refine((v): v is number => v != null, t().common.required),
   note: z.string().max(500),
+  coversOrderDelivery: z.boolean(),
 });
 
 // z.number().nullable() widens the raw input type (number | null); the
@@ -83,6 +85,7 @@ export function ExpenseForm({
       category: expense?.category ?? "",
       spentAt: expense?.spentAt ?? now,
       note: expense?.note ?? "",
+      coversOrderDelivery: expense?.coversOrderDelivery ?? false,
     },
   });
 
@@ -111,6 +114,9 @@ export function ExpenseForm({
         category: values.category,
         spentAt: values.spentAt,
         note: values.note.trim() || undefined,
+        ...(values.coversOrderDelivery || expense?.coversOrderDelivery
+          ? { coversOrderDelivery: values.coversOrderDelivery }
+          : {}),
       };
       if (expense) {
         await update({ expenseId: expense._id, ...payload });
@@ -176,6 +182,25 @@ export function ExpenseForm({
               hint={t().expenses.noteHint}
               placeholder={t().expenses.noteHint}
               className="sm:col-span-2"
+            />
+            <Controller
+              control={form.control}
+              name="coversOrderDelivery"
+              render={({ field }) => (
+                <div className="sm:col-span-2">
+                  <Label className="min-h-11 gap-3">
+                    <Checkbox
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                      aria-describedby="order-delivery-expense-hint"
+                    />
+                    {t().expenses.coversOrderDelivery}
+                  </Label>
+                  <p id="order-delivery-expense-hint" className="text-sm text-muted-foreground">
+                    {t().expenses.coversOrderDeliveryHint}
+                  </p>
+                </div>
+              )}
             />
           </CardContent>
           <CardFooter className="border-t">

@@ -102,6 +102,7 @@ export default defineSchema({
     price: v.optional(v.number()), // override, integer cents
     cost: v.optional(v.number()), // override, integer cents
     avgCost: v.optional(v.number()), // cached weighted-average cost, integer cents
+    avgCostVersion: v.optional(v.number()),
     sku: v.optional(v.string()),
     active: v.boolean(),
   })
@@ -342,6 +343,7 @@ export default defineSchema({
     categoryLower: v.string(), // lowercased copy — case-insensitive prefix search on the index
     spentAt: v.number(),
     spentDay: v.string(), // YYYY-MM-DD in shop tz
+    coversOrderDelivery: v.optional(v.boolean()), // already counted as order shipping in P/L
     note: v.optional(v.string()),
     userId: v.id("users"),
   })

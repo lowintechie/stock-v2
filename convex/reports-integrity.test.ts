@@ -197,15 +197,23 @@ describe("cash-basis report allocation integrity", () => {
     await addPayment(t, ids, saleId, 60, "2026-04-01", 500);
     await addPayment(t, ids, saleId, 60, "2026-04-02", 500);
     await addPayment(t, ids, saleId, -60, "2026-04-03", 600);
-    await t.run(async (ctx: MutationCtx) => {
-      await ctx.db.insert("expenses", {
-        amount: 13,
-        category: "Delivery",
-        categoryLower: "delivery",
-        spentAt: 500,
-        spentDay: "2026-04-02",
-        userId: ids.userId,
-      });
+    const payout = await t.mutation(api.expenses.create, {
+      amount: 13,
+      category: "Delivery",
+      spentAt: Date.UTC(2026, 3, 2),
+    });
+    expect((await dayReport(t, "2026-04-02")).expenses).toBe(13);
+    await t.mutation(api.expenses.update, {
+      expenseId: payout._id,
+      amount: payout.amount,
+      category: payout.category,
+      spentAt: payout.spentAt,
+      coversOrderDelivery: true,
+    });
+    await t.mutation(api.expenses.create, {
+      amount: 5,
+      category: "Delivery", // A separate spend, even though the category matches.
+      spentAt: Date.UTC(2026, 3, 3),
     });
 
     const first = await dayReport(t, "2026-04-01");
@@ -220,6 +228,8 @@ describe("cash-basis report allocation integrity", () => {
       10, 10, -10,
     ]);
     expect([first.deliveryCost, second.deliveryCost, refund.deliveryCost]).toEqual([7, 6, -6]);
+    expect([first.deliveryProfit, second.deliveryProfit, refund.deliveryProfit]).toEqual([3, 4, -4]);
+    expect(month.deliveryProfit).toBe(first.deliveryProfit + second.deliveryProfit + refund.deliveryProfit);
     expect(month.cogs).toBe(first.cogs + second.cogs + refund.cogs);
     expect(month.deliveryIncome).toBe(
       first.deliveryIncome + second.deliveryIncome + refund.deliveryIncome
@@ -227,7 +237,14 @@ describe("cash-basis report allocation integrity", () => {
     expect(month.deliveryCost).toBe(first.deliveryCost + second.deliveryCost + refund.deliveryCost);
     expect(month.moneyIn).toBe(60);
     expect(month.refunds).toBe(60);
+    expect(month.expenses).toBe(5);
+    expect([first.profit, second.profit, refund.profit]).toEqual([32, 34, -39]);
+    expect(month.profit).toBe(27);
     expect(month.profit).toBe(first.profit + second.profit + refund.profit);
+    const csv = await t.query(api.reports.getReportCsv, {
+      period: { type: "month", value: "2026-04" },
+    });
+    expect(csv.rows.slice(0, 3).map((row) => row.profit)).toEqual([32, 34, -39]);
 
     const detail = await t.query(api.sales.getDetail, { saleId });
     expect(detail?.profit).toBe(66);
@@ -243,5 +260,51 @@ describe("cash-basis report allocation integrity", () => {
     const channel = channels.find((row) => row.channelId === ids.channelId);
     expect(channel?.revenue).toBe(60);
     expect(channel?.profit).toBe(32); // 60 cash - 21 item cost - 7 allocated delivery cost.
+  });
+
+  test("a reduced order total cannot inflate its collected shipping or delivery profit", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const saleId = await addSale(t, ids, {
+      code: "SHIPPING-OVERPAYMENT",
+      unitPrice: 800,
+      unitCost: 400,
+      deliveryFee: 200,
+      deliveryCost: 150,
+    });
+
+    await addPayment(t, ids, saleId, 1000, "2026-04-01", 500);
+    await t.run(async (ctx) => {
+      await ctx.db.patch(saleId, { discount: 500 });
+    });
+    await addPayment(t, ids, saleId, -500, "2026-04-02", 600);
+
+    const paid = await dayReport(t, "2026-04-01");
+    const refund = await dayReport(t, "2026-04-02");
+    const csv = await t.query(api.reports.getReportCsv, {
+      period: { type: "month", value: "2026-04" },
+    });
+
+    expect(paid).toMatchObject({
+      moneyIn: 1000,
+      cogs: 400,
+      deliveryIncome: 200,
+      deliveryCost: 150,
+      deliveryProfit: 50,
+    });
+    expect(refund).toMatchObject({
+      moneyIn: -500,
+      cogs: 0,
+      deliveryIncome: 0,
+      deliveryCost: 0,
+      deliveryProfit: 0,
+    });
+    expect(csv.rows[0]).toMatchObject({
+      day: "2026-04-01",
+      deliveryIncome: 200,
+      deliveryCost: 150,
+      deliveryProfit: 50,
+    });
+    expect(csv.rows[1].deliveryProfit).toBe(0);
   });
 });

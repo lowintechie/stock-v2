@@ -7,7 +7,7 @@ import { expenseDoc } from "./types";
 
 // T18 — expenses (AGENTS.md rule #7: expenses are first-class). Every spend
 // is a row; daily P/L subtracts the rows whose spentDay matches the report
-// day (cash basis, indexed — reports never scan). There is no delete: an
+// day unless the spend is already counted as order shipping. There is no delete: an
 // expense is a financial record and the day's numbers must never silently
 // change — mistakes are fixed by editing the row. Category text is snapshotted
 // on the expense so reports and old records survive category changes.
@@ -44,6 +44,7 @@ export const create = mutation({
     amount: v.number(),
     category: v.string(),
     spentAt: v.number(),
+    coversOrderDelivery: v.optional(v.boolean()),
     note: v.optional(v.string()),
   },
   returns: expenseDoc,
@@ -62,6 +63,7 @@ export const create = mutation({
       categoryLower: category.toLowerCase(),
       spentAt,
       spentDay: dayString(spentAt, shop.timezone),
+      coversOrderDelivery: args.coversOrderDelivery,
       note: cleanNote(args.note),
       userId: staff._id,
     });
@@ -77,6 +79,7 @@ export const update = mutation({
     amount: v.number(),
     category: v.string(),
     spentAt: v.number(),
+    coversOrderDelivery: v.optional(v.boolean()),
     note: v.optional(v.string()),
   },
   returns: expenseDoc,
@@ -99,6 +102,9 @@ export const update = mutation({
       categoryLower: category.toLowerCase(),
       spentAt,
       spentDay: dayString(spentAt, shop.timezone),
+      ...(args.coversOrderDelivery === undefined
+        ? {}
+        : { coversOrderDelivery: args.coversOrderDelivery }),
       note: cleanNote(args.note),
       userId: staff._id,
     });

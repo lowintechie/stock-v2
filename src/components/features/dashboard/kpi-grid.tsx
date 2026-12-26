@@ -23,17 +23,18 @@ export type DashboardKpis = {
   sales: number;
   purchases: number;
   invoices: number;
-  profit: number;
 };
 
 export function DashboardKpiGrid({
   kpis,
   salesDue,
+  profit,
   currency,
   lang,
 }: {
-  kpis: DashboardKpis;
-  salesDue: number | Error | undefined;
+  kpis?: DashboardKpis;
+  salesDue?: number | Error;
+  profit: number | "unavailable" | undefined;
   currency: string;
   lang: Language;
 }) {
@@ -47,7 +48,7 @@ export function DashboardKpiGrid({
     href?: string;
     negative?: boolean;
   }[] = [
-    {
+    ...(kpis ? [{
       key: "sales",
       label: dash.kpiSales,
       value: formatMoney(kpis.sales, currency, lang),
@@ -80,14 +81,16 @@ export function DashboardKpiGrid({
       value: String(kpis.invoices),
       icon: Invoice01Icon,
       tile: "bg-violet/15 text-violet",
-    },
+    }] : []),
     {
       key: "profit",
       label: dash.kpiProfit,
-      value: formatMoney(kpis.profit, currency, lang),
+      value: typeof profit === "number"
+        ? formatMoney(profit, currency, lang)
+        : profit === "unavailable" ? dash.kpiUnavailable : t().common.loading,
       icon: TrendingUpDownIcon,
       tile: "bg-primary/15 text-primary",
-      negative: kpis.profit < 0,
+      negative: typeof profit === "number" && profit < 0,
     },
   ];
 

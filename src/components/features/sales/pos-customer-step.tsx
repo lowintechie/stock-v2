@@ -147,7 +147,8 @@ export function PosCustomerStep({
         address: address.trim() || undefined,
       });
       toast.success(
-        result.created ? t().customers.created : t().customers.existingSelected
+        result.created ? t().customers.created : t().customers.existingSelected,
+        { position: "top-right", className: "pos-customer-notice" },
       );
       setNewOpen(false);
       setName("");

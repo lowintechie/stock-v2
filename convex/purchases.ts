@@ -564,7 +564,6 @@ export const update = mutation({
     const rewritesLedger =
       wasReceived !== isReceived ||
       (isReceived && (receivedAtChanged || membershipChanged));
-    const affectedVariants: Id<"productVariants">[] = [];
     if (rewritesLedger) {
       await assertRewriteKeepsStockNonnegative(
         ctx,
@@ -584,12 +583,6 @@ export const update = mutation({
             staff._id,
             effectiveReceivedAt!,
           );
-          affectedVariants.push(lines[i].variantId);
-        }
-      } else {
-        // Un-arriving: collect variants that lost stock
-        for (const item of existing) {
-          affectedVariants.push(item.variantId);
         }
       }
     }
@@ -610,9 +603,20 @@ export const update = mutation({
         : { otherCost: args.otherCost ?? undefined }),
     });
 
-    // Update cached avgCost for all variants whose stock changed
-    if (affectedVariants.length > 0) {
-      await updateAvgCost(ctx, [...new Set(affectedVariants)]);
+    // Removed variants also need refreshing. Unit cost edits and changes to
+    // shared delivery costs can affect the average without a ledger rewrite.
+    const lineCostChanged = lines.some(
+      (line) => line.purchaseItemId !== undefined &&
+        line.unitCost !== byId.get(line.purchaseItemId)?.unitCost,
+    );
+    const deliveryCostChanged = args.deliveryCost !== undefined &&
+      (args.deliveryCost ?? 0) !== (purchase.deliveryCost ?? 0);
+    if (rewritesLedger || (isReceived && (lineCostChanged || deliveryCostChanged))) {
+      const affectedVariants = new Set([
+        ...existing.map((item) => item.variantId),
+        ...lines.map((line) => line.variantId),
+      ]);
+      await updateAvgCost(ctx, [...affectedVariants]);
     }
 
     return (await ctx.db.get(args.purchaseId))!;
